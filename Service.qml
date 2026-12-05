@@ -134,6 +134,63 @@ Item {
   property string wallpaperFile: ""
   readonly property string wallpaperUrl: wallpaperFile !== "" ? "file://" + wallpaperFile : ""
 
+  // Each desktop's own wallpaper, as bfcavaco.background keeps it
+  // ({ workspaces: { "<id>": { path, monitor, desktop } } }); a desktop
+  // without one shows the general wallpaper.
+  readonly property string wsBackgroundsFile: Quickshell.env("HOME") + "/.config/omarchy/workspace-backgrounds.json"
+  property var wsBackgrounds: ({})
+
+  FileView {
+    id: wsBackgroundsView
+    path: root.wsBackgroundsFile
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      try { root.wsBackgrounds = (JSON.parse(String(text() || "{}")) || {}).workspaces || {} }
+      catch (e) { root.wsBackgrounds = ({}) }
+    }
+    onLoadFailed: root.wsBackgrounds = ({})
+  }
+
+  function wallpaperUrlFor(id) {
+    var entry = id > 0 ? root.wsBackgrounds[String(id)] : null
+    var path = entry && entry.path ? String(entry.path) : ""
+    return path !== "" ? "file://" + path : root.wallpaperUrl
+  }
+
+  // The distinct per-desktop wallpapers, kept decoded like the general one.
+  readonly property var wsWallpaperUrls: {
+    var seen = []
+    for (var id in root.wsBackgrounds) {
+      var u = root.wallpaperUrlFor(Number(id))
+      if (seen.indexOf(u) === -1 && u !== root.wallpaperUrl) seen.push(u)
+    }
+    return seen
+  }
+
+  // A desktop's wallpaper goes with it when desktops move: `pairs` maps a
+  // desktop's old id to its new one; `dropped` (0: none) is a desktop that
+  // goes away, its wallpaper with it.
+  function remapBackgrounds(pairs, dropped) {
+    var old = root.wsBackgrounds || {}
+    var next = Object.assign({}, old)
+    var changed = false
+    if (dropped > 0 && next[String(dropped)] !== undefined) { delete next[String(dropped)]; changed = true }
+    for (var k in pairs) if (next[k] !== undefined) { delete next[k]; changed = true }
+    for (var j in pairs) {
+      var entry = old[j]
+      if (entry === undefined || Number(j) === Number(dropped)) continue
+      var copy = Object.assign({}, entry)
+      copy.desktop = root.slotOf(Number(pairs[j]))
+      next[String(pairs[j])] = copy
+      changed = true
+    }
+    if (!changed) return
+    root.wsBackgrounds = next
+    wsBackgroundsView.setText(JSON.stringify({ workspaces: next }, null, 2) + "\n")
+  }
+
   Process {
     id: wallpaperProbe
     running: true
@@ -522,6 +579,7 @@ Item {
       if (slot !== k) mapping[list[k].id] = list[slot].id
     }
     moveWorkspaces(mapping, monitorName)
+    remapBackgrounds(mapping, 0)
   }
 
   // Move every window of each workspace in `mapping` (id -> id) to the
@@ -711,6 +769,9 @@ Item {
     }
     root.selIndex = Math.max(idx - 1, 0)
     if (busy) moveWorkspaces(mapping, root.selMonitor)
+    var shifted = {}
+    for (var from in mapping) if (Number(from) !== removed) shifted[from] = mapping[from]
+    remapBackgrounds(shifted, removed)
     rebuildTimer.restart()
   }
 
@@ -907,7 +968,17 @@ Item {
         id: fullWallpaper
         width: win.screenWidth
         height: win.screenHeight
-        source: root.wallpaperUrl
+        // The wallpaper of the desktop this monitor will most likely enter:
+        // the target while leaving, else the selection here, else the one
+        // it shows.
+        readonly property int likelyId: {
+          if (root.entering && root.targets[win.screenName] > 0) return root.targets[win.screenName]
+          var list = root.boards[win.screenName] || []
+          if (root.selMonitor === win.screenName && list[root.selIndex]) return list[root.selIndex].id
+          for (var i = 0; i < list.length; i++) if (list[i].active) return list[i].id
+          return 0
+        }
+        source: root.wallpaperUrlFor(likelyId)
         sourceSize: Qt.size(win.screenWidth, win.screenHeight)
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
@@ -924,6 +995,16 @@ Item {
         sourceSize: win.thumbWallpaperSize
         asynchronous: true
         visible: false
+      }
+      Repeater {
+        model: root.wsWallpaperUrls
+        Image {
+          required property var modelData
+          source: modelData
+          sourceSize: win.thumbWallpaperSize
+          asynchronous: true
+          visible: false
+        }
       }
 
       Item {
@@ -1105,7 +1186,7 @@ Item {
 
               Image {
                 anchors.fill: parent
-                source: root.wallpaperUrl
+                source: root.wallpaperUrlFor(tile.ws ? tile.ws.id : 0)
                 sourceSize: win.thumbWallpaperSize
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true

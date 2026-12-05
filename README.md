@@ -22,3 +22,7 @@ end, { dont_inhibit = true })
 Optional blur behind it (`looknfeel.lua`): a layer rule for namespace `^bfcavaco-deskgrid$`.
 
 IPC: `omarchy-shell bfcavaco.deskgrid toggle|open|close|left|right|up|down|commit|shift|removeSelected|dump`.
+
+Per-desktop wallpapers: tiles show the wallpaper chosen for each desktop in
+`~/.config/omarchy/workspace-backgrounds.json` (written by the background plugin),
+and a desktop's wallpaper moves with it when desktops are reordered or removed.
