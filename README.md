@@ -1,0 +1,24 @@
+# Deskgrid
+
+Workspace overview for the [Omarchy](https://omarchy.org) shell, like Mission Control:
+<kbd>Alt</kbd>+<kbd>↑</kbd> shows, on every monitor, previews of that monitor's workspaces.
+Arrows + <kbd>Enter</kbd> or a click switch; <kbd>Esc</kbd> or <kbd>Alt</kbd>+<kbd>↑</kbd> again close.
+
+## Install
+
+```bash
+git clone https://github.com/bfcavaco/deskgrid ~/.config/omarchy/plugins/bfcavaco.deskgrid
+omarchy plugin enable bfcavaco.deskgrid
+```
+
+Hyprland binding (`~/.config/hypr/bindings.lua`):
+
+```lua
+o.bind("ALT + UP", "Workspace overview", function()
+  hl.dispatch(hl.dsp.global("bfcavaco-deskgrid:toggle"))
+end, { dont_inhibit = true })
+```
+
+Optional blur behind it (`looknfeel.lua`): a layer rule for namespace `^bfcavaco-deskgrid$`.
+
+IPC: `omarchy-shell bfcavaco.deskgrid toggle|open|close|left|right|up|down|commit|dump`.

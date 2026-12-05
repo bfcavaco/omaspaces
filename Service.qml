@@ -1,0 +1,1248 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Hyprland
+import Quickshell.Wayland
+import qs.Commons
+import qs.Commons as Commons
+
+// Workspace overview, like Mission Control. ALT + UP calls the global shortcut
+// bfcavaco-deskgrid:toggle (see ~/.config/hypr/bindings.lua). Every monitor
+// shows tiles for its own workspaces (the same list as the bar: slots 1-5 of
+// its block, any others that exist, then guests), each a scaled-down picture
+// of the workspace with its windows in place. Arrows move a selection across
+// all monitors, Home/End jump to the selection's monitor's first/last tile,
+// Enter or a click switches, Escape or ALT + UP again closes.
+// Dragging a tile onto another tile of the same monitor (or Shift + arrows on
+// the selection) swaps the two workspaces' windows, so the workspace moves to
+// that position; the screen showing either of them follows its windows.
+Item {
+  id: root
+
+  // Injected by omarchy-shell.
+  property var shell: null
+  property var manifest: null
+
+  Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  readonly property int slots: 10
+  readonly property int enterMs: 180
+  readonly property int exitMs: 120
+  // Leaving: the chosen workspace's tile grows to fill its monitor, as if
+  // entering it, and so does each other monitor's active one.
+  readonly property int enterTileMs: 220
+  // Then the overlay goes in one step: by then the grown picture covers the
+  // whole screen and matches it. No fade: the blur layer rule blurs whatever
+  // shows through a half-transparent overlay and switches off abruptly as it
+  // fades, which flashed. For the same reason the scrim stays until then.
+  // Hyprland's own workspace animation (slide), read at load: when we switch,
+  // the overlay stays until it is over, so it never vanishes mid-slide.
+  property int workspaceAnimMs: 300
+  // Hyprland's own setting for that animation ({ enabled, speed, bezier,
+  // style }), put back after a move switches workspaces without it.
+  property var workspacesAnim: null
+
+  Process {
+    running: true
+    command: ["hyprctl", "-j", "animations"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text)
+          var list = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : []
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].name !== "workspaces") continue
+            root.workspacesAnim = list[i]
+            var ms = list[i].enabled ? Number(list[i].speed) * 100 : 0
+            if (ms >= 0 && ms <= 2000) root.workspaceAnimMs = Math.round(ms)
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  // Whether the overview is up (drives the fade) and whether its surfaces are
+  // mapped (stays true while the fade out runs).
+  property bool open: false
+  property bool mapped: false
+  // While leaving: which workspace each monitor ends up on, whose tile grows.
+  property bool entering: false
+  property var targets: ({})
+
+  // { monitorName: [{ id, label, active, windows: [...] }] }
+  property var boards: ({})
+  // Monitor names, left to right.
+  property var monitorOrder: []
+  property string focusedMonitorName: ""
+  property string selMonitor: ""
+  property int selIndex: -1
+  // One highlight (the zoom), moved by the arrows and by real pointer
+  // movement. It starts on the focused monitor's active workspace.
+  property bool selShown: true
+  // Bumped on every open, so each window forgets where the pointer was.
+  property int openSerial: 0
+
+  // The theme's green marks each monitor's active workspace. Commons.Color does
+  // not expose it, so read it from the theme's colors.toml (green, or color2),
+  // following theme switches; a plain green if the theme has none.
+  property color activeColor: "#5fb85f"
+
+  function parseGreen(raw) {
+    var found = ""
+    var lines = String(raw || "").split("\n")
+    for (var i = 0; i < lines.length && i < 400; i++) {
+      var m = lines[i].match(/^\s*(green|color2)\s*=\s*"(#[0-9a-fA-F]{6})"/)
+      if (m && (m[1] === "green" || found === "")) found = m[2]
+    }
+    root.activeColor = found !== "" ? found : "#5fb85f"
+  }
+
+  FileView {
+    path: Commons.Color.currentThemePath + "/colors.toml"
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: root.parseGreen(text())
+    onLoadFailed: root.parseGreen("")
+  }
+
+  readonly property string wallpaper: Commons.Color.stateHome + "/omarchy/current/background"
+  // The file the wallpaper link points to, looked up at load and on every
+  // opening. The pictures stay decoded between openings (a 5K wallpaper takes
+  // half a second to decode, every time); a new file name is what tells them
+  // the wallpaper changed.
+  property string wallpaperFile: ""
+  readonly property string wallpaperUrl: wallpaperFile !== "" ? "file://" + wallpaperFile : ""
+
+  Process {
+    id: wallpaperProbe
+    running: true
+    command: ["readlink", "-f", root.wallpaper]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var f = String(text || "").trim()
+        if (f !== "") root.wallpaperFile = f
+      }
+    }
+  }
+
+  // ------------------------------------------------------------- workspaces
+
+  function slotOf(id) { return (id - 1) % root.slots + 1 }
+  function blockOf(id) { return Math.floor((id - 1) / root.slots) }
+
+  function labelFor(id, name) {
+    name = String(name || "")
+    if (id > 0 && (name === "" || name === String(id))) {
+      var slot = root.slotOf(id)
+      return slot === root.slots ? "0" : String(slot)
+    }
+    return name.length > 24 ? name.slice(0, 23) + "…" : name
+  }
+
+  // The monitor's own block (the first five, then any others that exist) and
+  // any guests from other blocks, as the bar lists them.
+  function workspaceIdsFor(monitor) {
+    var name = monitor.name
+    var activeId = monitor.activeWorkspace ? monitor.activeWorkspace.id : 0
+    var block = activeId > 0 ? root.blockOf(activeId) : 0
+    var base = block * root.slots
+    var ids = [base + 1, base + 2, base + 3, base + 4, base + 5]
+    var guests = []
+    var values = Hyprland.workspaces.values
+    for (var i = 0; i < values.length; i++) {
+      var id = values[i].id
+      if (id <= 0) continue
+      if (root.blockOf(id) === block) {
+        if (ids.indexOf(id) === -1) ids.push(id)
+      } else if (values[i].monitor && values[i].monitor.name === name) {
+        if (guests.indexOf(id) === -1) guests.push(id)
+      }
+    }
+    ids.sort(function(a, b) { return a - b })
+    guests.sort(function(a, b) { return a - b })
+    return ids.concat(guests)
+  }
+
+  function workspaceName(id) {
+    var values = Hyprland.workspaces.values
+    for (var i = 0; i < values.length; i++)
+      if (values[i].id === id) return values[i].name
+    return ""
+  }
+
+  function screenFor(name) {
+    var screens = Quickshell.screens
+    for (var i = 0; i < screens.length; i++)
+      if (screens[i].name === name) return screens[i]
+    return null
+  }
+
+  function normalAddress(address) {
+    var a = String(address || "").trim()
+    if (a && a.indexOf("0x") !== 0) a = "0x" + a
+    return a
+  }
+
+  function iconFor(appId) {
+    if (!appId) return Quickshell.iconPath("application-x-executable", true)
+    var entry = DesktopEntries.heuristicLookup(appId)
+    var candidates = []
+    if (entry && entry.icon) candidates.push(entry.icon)
+    candidates.push(appId, appId.toLowerCase())
+    for (var i = 0; i < candidates.length; i++) {
+      var p = Quickshell.iconPath(candidates[i], true)
+      if (p && p.length > 0) return p
+    }
+    return Quickshell.iconPath("application-x-executable", true)
+  }
+
+  function build() {
+    root.focusedMonitorName = Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : ""
+
+    var boards = {}
+    var where = {}  // workspace id -> [monitorName, index]
+    var order = []
+    var monitors = Hyprland.monitors.values
+    for (var m = 0; m < monitors.length; m++) {
+      var mon = monitors[m]
+      if (!root.screenFor(mon.name)) continue
+      var activeId = mon.activeWorkspace ? mon.activeWorkspace.id : 0
+      var ids = workspaceIdsFor(mon)
+      var list = []
+      for (var k = 0; k < ids.length; k++) {
+        list.push({ id: ids[k], label: labelFor(ids[k], workspaceName(ids[k])), active: ids[k] === activeId, windows: [] })
+        where[ids[k]] = [mon.name, k]
+      }
+      boards[mon.name] = list
+      order.push(mon.name)
+    }
+    order.sort(function(a, b) {
+      var sa = root.screenFor(a), sb = root.screenFor(b)
+      return (sa.x - sb.x) || (sa.y - sb.y)
+    })
+
+    var toplevels = Hyprland.toplevels.values
+    for (var i = 0; i < toplevels.length; i++) {
+      var t = toplevels[i]
+      var ipc = t.lastIpcObject || {}
+      var wsId = t.workspace ? t.workspace.id : (ipc.workspace ? Number(ipc.workspace.id) : 0)
+      var spot = where[wsId]
+      if (!spot || !ipc.at || !ipc.size) continue
+      if (ipc.hidden) continue
+      var screen = root.screenFor(spot[0])
+      var appId = String((t.wayland && t.wayland.appId) || ipc.class || "")
+      boards[spot[0]][spot[1]].windows.push({
+        toplevel: t,
+        address: normalAddress(t.address),
+        x: Number(ipc.at[0]) - screen.x,
+        y: Number(ipc.at[1]) - screen.y,
+        w: Math.max(1, Number(ipc.size[0])),
+        h: Math.max(1, Number(ipc.size[1])),
+        // Lower focusHistoryID = more recently focused: draw those last (on top),
+        // floating windows above tiled ones.
+        z: (ipc.floating ? 1000 : 0) + (ipc.fullscreen ? 2000 : 0) + (500 - Math.min(500, Number(ipc.focusHistoryID) || 0)),
+        icon: iconFor(appId)
+      })
+    }
+    for (var name in boards)
+      for (var w = 0; w < boards[name].length; w++)
+        boards[name][w].windows.sort(function(a, b) { return a.z - b.z })
+
+    root.boards = boards
+    root.monitorOrder = order
+  }
+
+  // ---------------------------------------------------------------- layout
+
+  // Columns, tile size for n workspace tiles on a screen.
+  function layoutFor(n, screenWidth, screenHeight) {
+    var gap = Style.space(28)
+    var labelH = Style.font.caption + Style.space(16)
+    var maxW = screenWidth * 0.88
+    var maxH = screenHeight * 0.78
+    var aspect = screenHeight > 0 ? screenWidth / screenHeight : 16 / 9
+    var cols = Math.max(1, Math.min(n, 5))
+    var rows = Math.max(1, Math.ceil(n / cols))
+    var tileW = Math.min(Style.space(460), (maxW - gap * (cols - 1)) / cols)
+    var fitByHeight = ((maxH - gap * (rows - 1)) / rows - labelH) * aspect
+    tileW = Math.floor(Math.max(Style.space(140), Math.min(tileW, fitByHeight)))
+    return { cols: cols, rows: rows, tileW: tileW, tileH: Math.round(tileW / aspect), label: labelH, gap: gap }
+  }
+
+  function colsOn(name) {
+    var screen = screenFor(name)
+    var n = (root.boards[name] || []).length
+    return layoutFor(Math.max(1, n), screen ? screen.width : 2560, screen ? screen.height : 1440).cols
+  }
+
+  // ------------------------------------------------------------- behaviour
+
+  function show() {
+    Hyprland.refreshToplevels()
+    Hyprland.refreshWorkspaces()
+    wallpaperProbe.running = true
+    build()
+    var list = root.boards[root.focusedMonitorName] || []
+    root.selMonitor = root.focusedMonitorName
+    root.selIndex = 0
+    for (var i = 0; i < list.length; i++) if (list[i].active) root.selIndex = i
+    root.selShown = true
+    root.openSerial++
+    closeTimer.stop()
+    switchTimer.stop()
+    root.pendingWorkspace = 0
+    root.entering = false
+    revealTimer.stop()
+    root.targets = ({})
+    root.mapped = true
+    root.open = true
+    // refreshToplevels() answers asynchronously: rebuild once it has.
+    rebuildTimer.restart()
+  }
+
+  function rebuild() {
+    if (!root.open) return
+    // A move under way rebuilds by itself once it has settled.
+    if (root.orderDragging || root.orderSettling) { rebuildTimer.restart(); return }
+    var sel = selectedWorkspace()
+    build()
+    var list = root.boards[root.selMonitor] || []
+    for (var i = 0; i < list.length; i++)
+      if (sel && list[i].id === sel.id) { root.selIndex = i; return }
+    root.selIndex = Math.min(root.selIndex, list.length - 1)
+  }
+
+  Timer {
+    id: rebuildTimer
+    interval: 60
+    onTriggered: root.rebuild()
+  }
+
+  // Keep the pictures right if windows come, go or move while it is up.
+  Connections {
+    target: Hyprland
+    enabled: root.open
+    function onRawEvent(event) {
+      var n = event.name
+      if (n === "openwindow" || n === "closewindow" || n === "movewindow" || n === "movewindowv2"
+          || n === "changefloatingmode" || n === "createworkspace" || n === "destroyworkspace"
+          || n === "workspacev2") {
+        Hyprland.refreshToplevels()
+        rebuildTimer.restart()
+      }
+    }
+  }
+
+  function selectedWorkspace() {
+    var list = root.boards[root.selMonitor] || []
+    return root.selIndex >= 0 && root.selIndex < list.length ? list[root.selIndex] : null
+  }
+
+  // Close, entering workspace `chosenId` on the selection's monitor (0: stay
+  // where we are). Every monitor's tile for the workspace it will show grows
+  // to fill the screen while the rest fades; the switch happens underneath.
+  function hide(chosenId) {
+    if (!root.open) return
+    var targets = {}
+    for (var name in root.boards) {
+      var list = root.boards[name]
+      for (var i = 0; i < list.length; i++) if (list[i].active) targets[name] = list[i].id
+    }
+    if (chosenId > 0) targets[root.selMonitor] = chosenId
+    root.targets = targets
+    root.switchRetries = 0
+    root.entering = Style.duration(root.enterTileMs) > 0
+    root.open = false
+    if (!root.entering) {
+      closeTimer.interval = Math.max(1, Style.duration(root.exitMs) + 20)
+      closeTimer.restart()
+      return
+    }
+    // Grow; if the workspace changes, also wait out Hyprland's slide behind
+    // the full-screen picture (switch goes out 30 ms in); then unmap.
+    var switching = chosenId > 0 && !root.isShown(chosenId)
+    revealTimer.interval = Math.max(Style.duration(root.enterTileMs), switching ? 30 + root.workspaceAnimMs + 20 : 0)
+    revealTimer.restart()
+  }
+
+  // Unmap only once the screen behind is settled: the chosen workspace is
+  // really shown (the first switch can be undone when the overlay lets go of
+  // the keyboard; then switch again, still hidden) and Hyprland's slide from
+  // the last workspace change is over. Otherwise the slide played after.
+  property real lastWorkspaceEvent: 0
+  property int switchRetries: 0
+
+  Connections {
+    target: Hyprland
+    enabled: root.mapped
+    function onRawEvent(event) {
+      var n = event.name
+      if (n === "workspace" || n === "workspacev2" || n === "focusedmon" || n === "focusedmonv2")
+        root.lastWorkspaceEvent = Date.now()
+    }
+  }
+
+  Timer {
+    id: revealTimer
+    onTriggered: {
+      if (root.open) return
+      var id = root.pendingWorkspace
+      if (id > 0 && !root.isShown(id) && root.switchRetries < 3) {
+        root.switchRetries++
+        root.switchTo(id)
+        revealTimer.interval = root.workspaceAnimMs + 60
+        revealTimer.restart()
+        return
+      }
+      var since = Date.now() - root.lastWorkspaceEvent
+      var settle = root.workspaceAnimMs + 30
+      if (since < settle) {
+        revealTimer.interval = settle - since
+        revealTimer.restart()
+        return
+      }
+      // Tests can hold the grown picture to compare it with the real screen.
+      closeTimer.interval = root.testHoldMs > 0 ? root.testHoldMs : 1
+      root.testHoldMs = 0
+      closeTimer.restart()
+    }
+  }
+
+  property int testHoldMs: 0
+
+  function toggle() {
+    if (root.open) hide(); else show()
+  }
+
+  function select(monitorName, index) {
+    var list = root.boards[monitorName] || []
+    if (index < 0 || index >= list.length) return
+    root.selShown = true
+    root.selMonitor = monitorName
+    root.selIndex = index
+  }
+
+  function commit() {
+    if (!root.open) return
+    var ws = selectedWorkspace()
+    hide(ws ? ws.id : 0)
+    if (!ws) return
+    // Switching while the layer still holds the keyboard loses: when it lets
+    // go, Hyprland gives focus back to the previous window and with it that
+    // window's workspace. So switch once the keyboard is released, and again
+    // after the surfaces are unmapped if it did not stick.
+    root.pendingWorkspace = ws.id
+    switchTimer.restart()
+  }
+
+  property int pendingWorkspace: 0
+
+  // ------------------------------------------------------------ reordering
+
+  // A workspace on its way to another position on its monitor: dragged (the
+  // tile follows the pointer) or settling (the move is done in Hyprland and
+  // the tiles glide to their new places). Meanwhile the others on that
+  // monitor step aside: each one between the two positions shifts one place
+  // towards the free one. orderTo is where the moving one will land.
+  property string orderMonitor: ""
+  property int orderFrom: -1
+  property int orderTo: -1
+  property bool orderDragging: false
+  property bool orderSettling: false
+  // Set for the one frame in which the pictures are rebuilt in their new
+  // order and every tile drops its offset: no animation then.
+  property bool snapping: false
+  readonly property int shiftMs: 200
+
+  // The place tile `k` of `monitorName` shows up at while a move is under way.
+  function slotFor(monitorName, k) {
+    if (root.orderFrom < 0 || monitorName !== root.orderMonitor) return k
+    var f = root.orderFrom, t = root.orderTo
+    if (k === f) return t
+    if (f < t && k > f && k <= t) return k - 1
+    if (t < f && k >= t && k < f) return k + 1
+    return k
+  }
+
+  function beginDrag(monitorName, index) {
+    settleTimer.stop()
+    root.orderMonitor = monitorName
+    root.orderFrom = index
+    root.orderTo = index
+    root.orderDragging = true
+    root.orderSettling = false
+    root.select(monitorName, index)
+  }
+
+  function dragOver(index) {
+    if (root.orderDragging && index >= 0) root.orderTo = index
+  }
+
+  // Released: move it there, or glide home if it was put back.
+  function endDrag() {
+    if (!root.orderDragging) return
+    root.orderDragging = false
+    settle()
+  }
+
+  // Move the workspace at `from` on `monitorName` to position `to`: every
+  // workspace in between moves one place over. Hyprland can't renumber
+  // workspaces, so the windows move instead, silently, each workspace's to
+  // the number of its new place. A monitor showing one of them switches with
+  // its windows, so the screen still shows the same thing; the focused
+  // monitor stays focused.
+  function applyOrder(monitorName, from, to) {
+    var list = root.boards[monitorName] || []
+    if (from < 0 || to < 0 || from >= list.length || to >= list.length || from === to) return
+    var mapping = {}
+    for (var k = 0; k < list.length; k++) {
+      var slot = slotFor(monitorName, k)
+      if (slot !== k) mapping[list[k].id] = list[slot].id
+    }
+    var moves = []
+    var toplevels = Hyprland.toplevels.values
+    for (var i = 0; i < toplevels.length; i++) {
+      var t = toplevels[i]
+      var ipc = t.lastIpcObject || {}
+      var id = t.workspace ? t.workspace.id : (ipc.workspace ? Number(ipc.workspace.id) : 0)
+      var address = normalAddress(t.address)
+      if (address && mapping[id] !== undefined) moves.push([address, mapping[id]])
+    }
+    // All of it in one go, with Hyprland's workspace slide off: the screen
+    // behind the overview switches to the workspace its windows went to, so
+    // it shows exactly what it showed before and nothing visibly moves.
+    var lua = ["hl.animation({ leaf = \"workspaces\", enabled = false })"]
+    for (var j = 0; j < moves.length; j++)
+      lua.push("hl.dispatch(hl.dsp.window.move({ workspace = \"" + moves[j][1] + "\", follow = false, window = \"address:" + moves[j][0] + "\" }))")
+
+    var focused = Hyprland.focusedMonitor
+    var focusedActive = focused && focused.activeWorkspace ? focused.activeWorkspace.id : 0
+    var monitors = Hyprland.monitors.values
+    var refocus = false
+    function focusLua(id) { return "hl.dispatch(hl.dsp.focus({ workspace = \"" + id + "\" }))" }
+    for (var m = 0; m < monitors.length; m++) {
+      var shown = monitors[m].activeWorkspace ? monitors[m].activeWorkspace.id : 0
+      if (mapping[shown] === undefined) continue
+      lua.push(focusLua(mapping[shown]))
+      if (focused && monitors[m].name !== focused.name) refocus = true
+      else focusedActive = mapping[shown]
+    }
+    if (refocus && focusedActive > 0) lua.push(focusLua(focusedActive))
+    silentMove.command = ["hyprctl", "eval", lua.join("; ")]
+    silentMove.running = true
+  }
+
+  Process {
+    id: silentMove
+    onExited: {
+      Hyprland.refreshToplevels()
+      Hyprland.refreshWorkspaces()
+      restoreAnim.restart()
+    }
+  }
+
+  // The slide comes back once the switch has gone through.
+  Timer {
+    id: restoreAnim
+    interval: 120
+    onTriggered: {
+      var a = root.workspacesAnim
+      var lua = a
+        ? "hl.animation({ leaf = \"workspaces\", enabled = " + (a.enabled ? "true" : "false") + ", speed = " + Number(a.speed)
+          + ", bezier = \"" + String(a.bezier || "default") + "\"" + (a.style ? ", style = \"" + String(a.style) + "\"" : "") + " })"
+        : "hl.animation({ leaf = \"workspaces\", enabled = true })"
+      restoreProc.command = ["hyprctl", "eval", lua]
+      restoreProc.running = true
+    }
+  }
+
+  Process { id: restoreProc }
+
+  // The tiles glide to their places while Hyprland moves the windows; then,
+  // in one frame, the pictures are rebuilt in the new order and the offsets
+  // dropped.
+  function settle() {
+    root.orderSettling = true
+    // The selection stays on the moving tile; it moves with it at the end.
+    if (root.orderTo !== root.orderFrom) applyOrder(root.orderMonitor, root.orderFrom, root.orderTo)
+    settleTimer.interval = Math.max(Style.duration(root.shiftMs), 160) + 60
+    settleTimer.restart()
+  }
+
+  Timer {
+    id: settleTimer
+    onTriggered: root.finishOrder()
+  }
+
+  // After a move the tiles are rebuilt with their new windows, and each
+  // window's picture has to be captured again, which takes a moment. So
+  // first every tile of that monitor is photographed where it shows up, and
+  // the photo covers the rebuilt tile until the captures are in.
+  property var frozen: ({})
+  property var freezing: ({})
+  property int freezeSerial: 0
+  property int freezePending: 0
+
+  function finishOrder() {
+    if (root.orderTo === root.orderFrom || !root.open) { applyOrderFinish(); return }
+    root.freezing = ({})
+    root.freezePending = (root.boards[root.orderMonitor] || []).length
+    root.freezeSerial++
+    freezeTimeout.restart()
+  }
+
+  function frozenReady(monitorName, slot, result) {
+    if (monitorName !== root.orderMonitor || root.orderFrom < 0) return
+    root.freezing[slot] = result
+    if (--root.freezePending <= 0) { freezeTimeout.stop(); applyOrderFinish() }
+  }
+
+  Timer {
+    id: freezeTimeout
+    interval: 150
+    onTriggered: root.applyOrderFinish()
+  }
+
+  Timer {
+    id: thawTimer
+    interval: 700
+    onTriggered: root.frozen = ({})
+  }
+
+  function applyOrderFinish() {
+    if (root.orderFrom < 0) return
+    freezeTimeout.stop()
+    var moved = root.orderTo !== root.orderFrom
+    if (moved) {
+      var f = {}
+      f[root.orderMonitor] = root.freezing
+      root.frozen = f
+      root.freezing = ({})
+      thawTimer.restart()
+    }
+    root.snapping = true
+    var monitorName = root.orderMonitor, to = root.orderTo
+    root.orderSettling = false
+    if (moved && root.open) build()
+    root.orderMonitor = ""
+    root.orderFrom = -1
+    root.orderTo = -1
+    if (moved) root.select(monitorName, to)
+    Qt.callLater(function() { root.snapping = false })
+  }
+
+  // Shift + arrows: move the selected workspace one place, within its monitor.
+  function shift(dx, dy) {
+    if (!root.open || root.orderDragging || root.orderSettling) return
+    var list = root.boards[root.selMonitor] || []
+    var cols = colsOn(root.selMonitor)
+    var to = root.selIndex + (dy !== 0 ? dy * cols : dx)
+    if (to < 0 || to >= list.length) return
+    root.orderMonitor = root.selMonitor
+    root.orderFrom = root.selIndex
+    root.orderTo = to
+    settle()
+  }
+
+  function switchTo(id) {
+    if (id > 0) Hyprland.dispatch("hl.dsp.focus({ workspace = \"" + id + "\" })")
+  }
+
+  function isShown(id) {
+    var monitors = Hyprland.monitors.values
+    for (var i = 0; i < monitors.length; i++)
+      if (monitors[i].focused && monitors[i].activeWorkspace && monitors[i].activeWorkspace.id === id) return true
+    return false
+  }
+
+  Timer {
+    id: switchTimer
+    interval: 30
+    onTriggered: root.switchTo(root.pendingWorkspace)
+  }
+
+  function activate(monitorName, index) {
+    select(monitorName, index)
+    commit()
+  }
+
+  // Left/Right step through a monitor's tiles and carry on into the next
+  // monitor at its edge; Up/Down move a row within the monitor.
+  function move(dx, dy) {
+    if (!root.open) return
+    // The pointer left the tiles: the first arrow brings the highlight back
+    // where it was, the next ones move it.
+    if (!root.selShown) { root.selShown = true; return }
+    var name = root.selMonitor
+    var list = root.boards[name] || []
+    var cols = colsOn(name)
+    var i = root.selIndex
+    if (dy !== 0) {
+      var j = i + dy * cols
+      if (j >= 0 && j < list.length) root.selIndex = j
+      else if (dy > 0 && Math.floor(i / cols) < Math.floor((list.length - 1) / cols)) root.selIndex = list.length - 1
+      return
+    }
+    var col = i % cols
+    var row = Math.floor(i / cols)
+    if (dx > 0 && col < cols - 1 && i + 1 < list.length) { root.selIndex = i + 1; return }
+    if (dx < 0 && col > 0) { root.selIndex = i - 1; return }
+    // Off the edge: the neighbouring monitor, same row where it has one.
+    var at = root.monitorOrder.indexOf(name)
+    var next = root.monitorOrder[at + (dx > 0 ? 1 : -1)]
+    if (next === undefined) return
+    var other = root.boards[next] || []
+    if (other.length === 0) return
+    var otherCols = colsOn(next)
+    var otherRow = Math.min(row, Math.floor((other.length - 1) / otherCols))
+    var target = dx > 0 ? otherRow * otherCols : Math.min(other.length - 1, otherRow * otherCols + otherCols - 1)
+    root.selMonitor = next
+    root.selIndex = target
+  }
+
+  // Home/End: the first or last workspace of the monitor the selection is on.
+  // Pressed again when already there, they go on to the neighbouring monitor,
+  // left to right, without wrapping: End to the next one's first workspace,
+  // Home to the previous one's last.
+  function edge(last) {
+    if (!root.open) return
+    if (!root.selShown) root.selShown = true
+    var list = root.boards[root.selMonitor] || []
+    if (list.length === 0) return
+    var target = last ? list.length - 1 : 0
+    if (root.selIndex !== target) { root.selIndex = target; return }
+    var at = root.monitorOrder.indexOf(root.selMonitor)
+    var next = root.monitorOrder[at + (last ? 1 : -1)]
+    if (next === undefined || (root.boards[next] || []).length === 0) return
+    root.selMonitor = next
+    root.selIndex = last ? 0 : root.boards[next].length - 1
+  }
+
+  Timer {
+    id: closeTimer
+    onTriggered: {
+      if (root.open) return
+      root.mapped = false
+      root.entering = false
+      root.targets = ({})
+      root.boards = ({})
+      var id = root.pendingWorkspace
+      root.pendingWorkspace = 0
+      if (id > 0) Qt.callLater(function() { if (!root.isShown(id)) root.switchTo(id) })
+    }
+  }
+
+  GlobalShortcut {
+    appid: "bfcavaco-deskgrid"
+    name: "toggle"
+    description: "Workspace overview: open or close"
+    onPressed: root.toggle()
+  }
+
+  // For scripts and tests: omarchy-shell bfcavaco.deskgrid toggle
+  IpcHandler {
+    target: "bfcavaco.deskgrid"
+    function toggle(): void { root.toggle() }
+    function open(): void { if (!root.open) root.show() }
+    function close(): void { root.hide() }
+    function left(): void { root.move(-1, 0) }
+    function right(): void { root.move(1, 0) }
+    function up(): void { root.move(0, -1) }
+    function down(): void { root.move(0, 1) }
+    function home(): void { root.edge(false) }
+    function end(): void { root.edge(true) }
+    function commit(): void { root.commit() }
+    // Move the selected workspace one place (dx, dy in tiles), as Shift + arrows.
+    function shift(dx: int, dy: int): void { root.shift(dx, dy) }
+    // Tests: keep the next leave's grown picture up for ms (max 5000).
+    function testHold(ms: int): void { root.testHoldMs = Math.max(0, Math.min(5000, ms)) }
+    function dump(): string {
+      var out = { open: root.open, workspaceAnimMs: root.workspaceAnimMs, focused: root.focusedMonitorName, order: root.monitorOrder,
+        selected: [root.selMonitor, root.selIndex, root.selShown, root.selectedWorkspace() ? root.selectedWorkspace().id : 0], boards: {} }
+      for (var name in root.boards)
+        out.boards[name] = root.boards[name].map(function(w) { return [w.id, w.active, w.windows.length] })
+      return JSON.stringify(out)
+    }
+  }
+
+  // ----------------------------------------------------------------- views
+
+  Variants {
+    model: Quickshell.screens
+
+    PanelWindow {
+      id: win
+      required property var modelData
+      screen: modelData
+
+      // Read once here: nested delegates shadow modelData.
+      readonly property string screenName: modelData ? modelData.name : ""
+      readonly property real screenWidth: modelData ? modelData.width : 0
+      readonly property real screenHeight: modelData ? modelData.height : 0
+      readonly property bool hasKeyboard: root.open && screenName === root.focusedMonitorName
+
+      readonly property var board: root.mapped ? (root.boards[screenName] || []) : []
+      readonly property var grid: root.layoutFor(Math.max(1, board.length), screenWidth, screenHeight)
+      // Where the pointer last was in this window (window coordinates; they
+      // don't move when a tile zooms), for this opening.
+      property int ptrSerial: -1
+      property real ptrX: 0
+      property real ptrY: 0
+
+      readonly property real thumbScale: screenWidth > 0 ? grid.tileW / screenWidth : 0.1
+      // The tile height is rounded, so vertical positions get their own scale;
+      // grown to full screen, windows then land exactly where the real ones are.
+      readonly property real thumbScaleY: screenHeight > 0 ? grid.tileH / screenHeight : 0.1
+
+      visible: root.mapped
+      color: "transparent"
+      anchors { top: true; left: true; bottom: true; right: true }
+      exclusionMode: ExclusionMode.Ignore
+      WlrLayershell.layer: WlrLayer.Overlay
+      WlrLayershell.namespace: "bfcavaco-deskgrid"
+      WlrLayershell.keyboardFocus: hasKeyboard ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+
+      // Dark enough for the labels to read over any app; Hyprland blurs what
+      // is behind it (layer rule in ~/.config/hypr/looknfeel.lua).
+      Rectangle {
+        anchors.fill: parent
+        color: Util.alpha(Commons.Color.background, 0.72)
+        opacity: root.open || root.entering ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: Style.duration(root.open ? root.enterMs : root.exitMs); easing.type: Easing.OutCubic } }
+      }
+
+      // Swallow clicks on the background; the overview stays up.
+      MouseArea { anchors.fill: parent }
+
+      // The wallpaper at full screen size, decoded in the background once,
+      // at load, and kept. Not drawn itself: the tile that grows to fill the
+      // screen shows it (through a ShaderEffectSource), so it ends up as sharp
+      // as the real desktop instead of a stretched thumbnail.
+      Image {
+        id: fullWallpaper
+        width: win.screenWidth
+        height: win.screenHeight
+        source: root.wallpaperUrl
+        sourceSize: Qt.size(win.screenWidth, win.screenHeight)
+        fillMode: Image.PreserveAspectCrop
+        asynchronous: true
+        smooth: true
+        visible: false
+      }
+
+      // The tiles' wallpaper, at one fixed size, also decoded once and kept:
+      // holding it here keeps it in Qt's image cache, so every tile's picture
+      // (same file, same size) is there the moment the tile is made.
+      readonly property size thumbWallpaperSize: Qt.size(Math.round(screenWidth / 2), Math.round(screenHeight / 2))
+      Image {
+        source: root.wallpaperUrl
+        sourceSize: win.thumbWallpaperSize
+        asynchronous: true
+        visible: false
+      }
+
+      Item {
+        anchors.fill: parent
+        focus: win.hasKeyboard
+
+        Keys.priority: Keys.BeforeItem
+        Keys.onPressed: function(event) {
+          var key = Util.readingKey(event)
+          if (event.key === Qt.Key_Escape) { root.hide(); event.accepted = true }
+          else if (event.key === Qt.Key_Up && (event.modifiers & Qt.AltModifier)) { root.hide(); event.accepted = true }
+          else if (event.modifiers & Qt.ShiftModifier && (key === Qt.Key_Left || key === Qt.Key_Right
+                   || event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
+            if (key === Qt.Key_Left) root.shift(-1, 0)
+            else if (key === Qt.Key_Right) root.shift(1, 0)
+            else root.shift(0, event.key === Qt.Key_Up ? -1 : 1)
+            event.accepted = true
+          }
+          else if (key === Qt.Key_Left) { root.move(-1, 0); event.accepted = true }
+          else if (key === Qt.Key_Right) { root.move(1, 0); event.accepted = true }
+          else if (event.key === Qt.Key_Up) { root.move(0, -1); event.accepted = true }
+          else if (event.key === Qt.Key_Down) { root.move(0, 1); event.accepted = true }
+          else if (event.key === Qt.Key_Home) { root.edge(false); event.accepted = true }
+          else if (event.key === Qt.Key_End) { root.edge(true); event.accepted = true }
+          else if (event.key === Qt.Key_Tab) { root.move(1, 0); event.accepted = true }
+          else if (event.key === Qt.Key_Backtab) { root.move(-1, 0); event.accepted = true }
+          else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) { root.commit(); event.accepted = true }
+        }
+      }
+
+      Grid {
+        id: tiles
+        anchors.centerIn: parent
+        columns: win.grid.cols
+        columnSpacing: win.grid.gap
+        rowSpacing: win.grid.gap
+        layoutDirection: Commons.I18n.rightToLeft ? Qt.RightToLeft : Qt.LeftToRight
+
+        opacity: root.open || root.entering ? 1 : 0
+        scale: root.open || root.entering ? 1 : 0.96
+        Behavior on opacity { NumberAnimation { duration: Style.duration(root.open ? root.enterMs : root.exitMs); easing.type: Easing.OutCubic } }
+        Behavior on scale {
+          NumberAnimation { duration: Style.duration(root.open ? root.enterMs : root.exitMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+        }
+
+        Repeater {
+          model: win.board.length
+
+          Item {
+            id: tile
+            required property int index
+            readonly property var ws: win.board[index] || null
+            readonly property bool isSelected: root.selMonitor === win.screenName && root.selIndex === index
+            readonly property bool isActive: !!ws && ws.active
+            // The one highlight: the selection, once shown.
+            readonly property bool highlighted: isSelected && root.selShown
+
+            width: win.grid.tileW
+            height: win.grid.tileH + win.grid.label
+
+            // The selected tile zooms in a little, from its centre: that alone
+            // marks it. A short ease-out that just passes the target and comes
+            // back (OutBack) gives the spring; measured, it reaches the zoom in
+            // ~50 ms and settles at 130 ms. A SpringAnimation kept wobbling for
+            // ~450 ms, which read as a slow system. Off when animations are off.
+            readonly property bool zoomed: highlighted && !root.entering
+            // Leaving: this monitor's target grows to fill the screen (enterP
+            // 0 -> 1), everything else on it fades out.
+            readonly property bool isTarget: root.entering && !!ws && root.targets[win.screenName] === ws.id
+            property real enterP: isTarget ? 1 : 0
+            Behavior on enterP {
+              NumberAnimation { duration: Style.duration(root.enterTileMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+            }
+            opacity: root.entering && !isTarget ? 0 : 1
+            Behavior on opacity { NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.OutCubic } }
+            // Moving: the dragged tile follows the pointer, above the others,
+            // and the others step aside to free the place it would land in;
+            // released, it glides into that place.
+            readonly property bool moving: root.orderMonitor === win.screenName && root.orderFrom === index
+            readonly property bool dragging: moving && root.orderDragging
+            property real dragDX: 0
+            property real dragDY: 0
+            // Where this tile shows up while a move is under way, relative to
+            // its own place in the grid.
+            readonly property int slot: root.slotFor(win.screenName, index)
+            readonly property real slotDX: ((slot % win.grid.cols) - (index % win.grid.cols)) * (win.grid.tileW + win.grid.gap)
+              * (Commons.I18n.rightToLeft ? -1 : 1)
+            readonly property real slotDY: (Math.floor(slot / win.grid.cols) - Math.floor(index / win.grid.cols))
+              * (win.grid.tileH + win.grid.label + win.grid.gap)
+            // Switched off for the frame the pointer takes over the dragged
+            // tile, and for the frame every tile drops its offset at once.
+            property bool glide: true
+            readonly property real offsetX: dragging ? dragDX : slotDX
+            readonly property real offsetY: dragging ? dragDY : slotDY
+            transform: Translate {
+              x: tile.offsetX
+              y: tile.offsetY
+              Behavior on x { enabled: tile.glide && !root.snapping; NumberAnimation { duration: Style.duration(root.shiftMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+              Behavior on y { enabled: tile.glide && !root.snapping; NumberAnimation { duration: Style.duration(root.shiftMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+            }
+            z: isTarget ? 10 : (moving ? 20 : (zoomed ? 1 : 0))
+            transformOrigin: Item.Center
+            scale: dragging ? 0.92 : (zoomed ? 1.09 : 1)
+            Behavior on scale {
+              // Not when the tiles are rebuilt after a move: the zoom passes
+              // from the moved tile to the one now in its place, at the
+              // same spot, and must not shrink and grow again.
+              enabled: Style.duration(100) > 0 && !root.snapping
+              NumberAnimation { duration: Style.duration(130); easing.type: Easing.OutBack; easing.overshoot: 1.4 }
+            }
+
+            // The workspace, scaled down: wallpaper and its windows in place.
+            Rectangle {
+              id: picture
+              width: win.grid.tileW
+              height: win.grid.tileH
+              radius: Style.cornerRadius * (1 - tile.enterP)
+              color: Commons.Color.background
+              clip: true
+              // The layer rounds the corners; while growing it would render at
+              // tile size and blur, so draw directly then.
+              layer.enabled: !tile.isTarget
+              layer.smooth: true
+              // From the tile's place in the window to the whole window (the
+              // grid is unscaled while leaving).
+              transform: [
+                Scale {
+                  xScale: 1 + (win.screenWidth / Math.max(1, picture.width) - 1) * tile.enterP
+                  yScale: 1 + (win.screenHeight / Math.max(1, picture.height) - 1) * tile.enterP
+                },
+                Translate {
+                  x: -(tiles.x + tile.x) * tile.enterP
+                  y: -(tiles.y + tile.y) * tile.enterP
+                }
+              ]
+
+              Image {
+                anchors.fill: parent
+                source: root.wallpaperUrl
+                sourceSize: win.thumbWallpaperSize
+                fillMode: Image.PreserveAspectCrop
+                asynchronous: true
+                smooth: true
+                mipmap: true
+                // Decoding the wallpaper takes a moment: fade it in when ready.
+                opacity: status === Image.Ready ? (tile.isTarget ? 1 : 0.9) : 0
+                Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+              }
+
+              // Just moved: the photo of what this place showed, until the
+              // rebuilt tile's windows are captured again.
+              Image {
+                anchors.fill: parent
+                z: 5
+                readonly property var shot: { var f = root.frozen[win.screenName]; return f ? f[tile.index] || null : null }
+                source: shot ? shot.url : ""
+                visible: !!shot
+                cache: false
+              }
+
+              Connections {
+                target: root
+                function onFreezeSerialChanged() {
+                  if (root.orderMonitor !== win.screenName) return
+                  var slot = tile.slot
+                  if (!picture.grabToImage(function(result) { root.frozenReady(win.screenName, slot, result) }))
+                    root.frozenReady(win.screenName, slot, null)
+                }
+              }
+
+              // Growing: the full-size wallpaper over the thumbnail one.
+              ShaderEffectSource {
+                anchors.fill: parent
+                visible: tile.isTarget && fullWallpaper.status === Image.Ready
+                sourceItem: visible ? fullWallpaper : null
+                live: false
+                smooth: true
+              }
+
+              Repeater {
+                model: tile.ws ? tile.ws.windows : []
+
+                Item {
+                  id: thumb
+                  required property var modelData
+                  readonly property var w: modelData
+                  readonly property var waylandToplevel: w.toplevel ? w.toplevel.wayland : null
+                  // Render at (up to) 1600 px wide into a mipmapped layer and
+                  // scale that: plain bilinear downscaling of the full capture
+                  // aliases (see bfcavaco.alttab).
+                  // The tile that grows to fill the screen draws its windows at
+                  // their own size instead, so they end up pixel-sharp.
+                  readonly property real renderW: tile.isTarget ? w.w : Math.min(1600, w.w)
+                  readonly property real renderH: renderW * w.h / w.w
+
+                  x: w.x * win.thumbScale
+                  y: w.y * win.thumbScaleY
+                  width: w.w * win.thumbScale
+                  height: w.h * win.thumbScaleY
+
+                  // The app's icon stands in only for a window whose picture
+                  // doesn't come: a capture takes a moment to arrive, and the
+                  // icon flashed up in its place every time.
+                  property bool captureLate: false
+                  Timer { interval: 700; running: true; onTriggered: thumb.captureLate = true }
+
+                  Rectangle {
+                    anchors.fill: parent
+                    visible: !shot.hasContent && thumb.captureLate
+                    radius: Style.space(4)
+                    color: Commons.Color.menu.background
+                    border.width: 1
+                    border.color: Util.alpha(Commons.Color.menu.text, 0.15)
+
+                    Image {
+                      anchors.centerIn: parent
+                      width: Math.round(Math.min(parent.width, parent.height) * 0.45)
+                      height: width
+                      sourceSize: Qt.size(width * 2, height * 2)
+                      source: thumb.w.icon
+                      fillMode: Image.PreserveAspectFit
+                      asynchronous: true
+                      smooth: true
+                    }
+                  }
+
+                  Item {
+                    visible: shot.hasContent
+                    width: thumb.renderW
+                    height: thumb.renderH
+                    transform: Scale { xScale: thumb.width / thumb.renderW; yScale: thumb.height / thumb.renderH }
+                    layer.enabled: shot.hasContent && !tile.isTarget
+                    layer.mipmap: true
+                    layer.smooth: true
+
+                    ScreencopyView {
+                      id: shot
+                      anchors.fill: parent
+                      smooth: true
+                      captureSource: root.mapped ? thumb.waylandToplevel : null
+                      live: root.open
+                      paintCursor: false
+                    }
+                  }
+                }
+              }
+
+            }
+
+            // Each monitor's active workspace: a green frame around its picture.
+            Rectangle {
+              visible: tile.isActive && !root.entering
+              x: picture.x - width / 2 + picture.width / 2
+              y: picture.y - height / 2 + picture.height / 2
+              width: picture.width + border.width * 2
+              height: picture.height + border.width * 2
+              radius: Style.cornerRadius + border.width
+              color: "transparent"
+              border.width: Math.max(3, Style.space(3))
+              border.color: root.activeColor
+            }
+
+            // How many windows. No number: the tiles' order already says it,
+            // and a number would visibly change as a workspace moves.
+            Column {
+              opacity: root.entering ? 0 : 1
+              Behavior on opacity { NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.OutCubic } }
+              anchors.top: picture.bottom
+              anchors.topMargin: Style.space(10)
+              anchors.horizontalCenter: picture.horizontalCenter
+              spacing: Style.space(2)
+
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: !tile.ws ? "" : (tile.ws.windows.length === 0 ? strings.t("empty")
+                  : strings.tn("windows", tile.ws.windows.length).arg(Commons.I18n.formatNumber(tile.ws.windows.length)))
+                color: Commons.Color.foreground
+                opacity: 0.6
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            MouseArea {
+              id: hover
+              x: picture.x
+              y: picture.y
+              width: picture.width
+              height: tile.height
+              hoverEnabled: true
+              // An open hand: the tile can be picked up and dragged; closed
+              // while it is.
+              cursorShape: tile.dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+
+              // Pressed here, in window coordinates; a drag starts once the
+              // pointer has gone a little way, and a click is then not a click.
+              property real pressX: 0
+              property real pressY: 0
+              property bool dragged: false
+
+              function tileAt(p) {
+                // By the tiles' own grid places, not childAt: the tiles under
+                // the pointer have stepped aside, and the dragged one is there.
+                var q = tiles.mapFromItem(null, p.x, p.y)
+                var kids = tiles.children
+                for (var i = 0; i < kids.length; i++) {
+                  var c = kids[i]
+                  if (c.index === undefined) continue
+                  if (q.x >= c.x && q.x < c.x + c.width && q.y >= c.y && q.y < c.y + c.height) return c.index
+                }
+                return -1
+              }
+
+              onPressed: function(mouse) {
+                var p = mapToItem(null, mouse.x, mouse.y)
+                pressX = p.x
+                pressY = p.y
+                dragged = false
+              }
+              onReleased: function(mouse) {
+                if (dragged) root.endDrag()
+              }
+              onCanceled: if (dragged) root.endDrag()
+              // Hovering is followed for the whole window (pointerWatch below);
+              // this only picks the tile up and drags it.
+              onPositionChanged: function(mouse) {
+                var p = mapToItem(null, mouse.x, mouse.y)
+                if (pressed && !root.entering) {
+                  if (!dragged && Math.abs(p.x - pressX) + Math.abs(p.y - pressY) > Style.space(8)) {
+                    dragged = true
+                    // The pointer takes the tile where it is, without a glide.
+                    tile.glide = false
+                    tile.dragDX = p.x - pressX
+                    tile.dragDY = p.y - pressY
+                    root.beginDrag(win.screenName, tile.index)
+                    tile.glide = true
+                  }
+                  if (dragged) {
+                    tile.glide = false
+                    tile.dragDX = p.x - pressX
+                    tile.dragDY = p.y - pressY
+                    tile.glide = true
+                    root.dragOver(tileAt(p))
+                  }
+                }
+              }
+              onClicked: if (!dragged) root.activate(win.screenName, tile.index)
+            }
+          }
+        }
+      }
+
+      // The zoom follows the pointer over the whole window: on every real
+      // move it goes to the tile under the pointer, or off when the pointer
+      // is over none. Watching each tile's own hover missed leaving a tile
+      // that came under a resting pointer (after a drop, or at opening), so
+      // the zoom stayed until the pointer reached another tile. Only real
+      // movement counts: a pointer that just rests somewhere when the
+      // overview opens changes nothing, and Qt also reports positions when
+      // the tiles zoom under a resting pointer. The selection itself stays,
+      // for the arrows to pick up.
+      Item {
+        id: pointerWatch
+        anchors.fill: parent
+        z: 100
+
+        // The tile under window point p: the zoomed one by its zoomed size
+        // first, since it covers its neighbours' edges, then the others.
+        function tileUnder(p) {
+          var kids = tiles.children
+          var best = -1
+          for (var i = 0; i < kids.length; i++) {
+            var c = kids[i]
+            if (c.index === undefined) continue
+            var s = c.scale
+            var cx = tiles.x + c.x + c.width / 2, cy = tiles.y + c.y + c.height / 2
+            if (Math.abs(p.x - cx) <= c.width * s / 2 && Math.abs(p.y - cy) <= c.height * s / 2) {
+              if (s > 1) return c.index
+              if (best < 0) best = c.index
+            }
+          }
+          return best
+        }
+
+        HoverHandler {
+          onPointChanged: {
+            if (!hovered || !root.open || root.entering || root.orderDragging || root.orderSettling) return
+            var p = point.position
+            var moved = win.ptrSerial === root.openSerial
+              && (Math.abs(p.x - win.ptrX) > 2 || Math.abs(p.y - win.ptrY) > 2)
+            if (win.ptrSerial !== root.openSerial || moved) {
+              win.ptrSerial = root.openSerial
+              win.ptrX = p.x
+              win.ptrY = p.y
+            }
+            if (!moved) return
+            var index = pointerWatch.tileUnder(p)
+            if (index >= 0) root.select(win.screenName, index)
+            else if (root.selMonitor === win.screenName || root.selShown) root.selShown = false
+          }
+        }
+      }
+
+    }
+  }
+}
