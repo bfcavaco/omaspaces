@@ -31,7 +31,7 @@ Item {
   readonly property int slots: 10
   // Tiles keep rounded corners and a soft shadow whatever Hyprland's own
   // rounding is (Style.cornerRadius follows it and may be 0).
-  readonly property real tileRadius: Math.max(Style.cornerRadius, Style.space(14))
+  readonly property real tileRadius: Math.max(Style.cornerRadius, Style.space(10))
   readonly property int enterMs: 180
   readonly property int exitMs: 120
   // Leaving: the chosen workspace's tile grows to fill its monitor, as if
@@ -63,6 +63,21 @@ Item {
             if (ms >= 0 && ms <= 2000) root.workspaceAnimMs = Math.round(ms)
           }
         } catch (e) {}
+      }
+    }
+  }
+
+  // Hyprland's cursor:no_warps, read at load: switching another monitor's
+  // workspace focuses that monitor, which would drag the pointer along (and
+  // the pointer then picks a tile). Warps are off for the switch, then put back.
+  property bool noWarps: false
+
+  Process {
+    running: true
+    command: ["hyprctl", "-j", "getoption", "cursor:no_warps"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try { var o = JSON.parse(text); root.noWarps = !!(o.int !== undefined ? o.int : o.bool) } catch (e) {}
       }
     }
   }
@@ -543,14 +558,24 @@ Item {
     var monitors = Hyprland.monitors.values
     var refocus = false
     function focusLua(id) { return "hl.dispatch(hl.dsp.focus({ workspace = \"" + id + "\" }))" }
+    function monitorLua(name) { return "hl.dispatch(hl.dsp.focus({ monitor = \"" + name + "\" }))" }
+    // Switch each monitor showing a moved workspace on that monitor itself:
+    // focusing a workspace that does not exist (an empty one) creates it on
+    // the focused monitor, and the other monitor would stay where it was.
+    lua.push("hl.config({ cursor = { no_warps = true } })")
     for (var m = 0; m < monitors.length; m++) {
       var shown = monitors[m].activeWorkspace ? monitors[m].activeWorkspace.id : 0
       if (mapping[shown] === undefined) continue
+      lua.push(monitorLua(monitors[m].name))
       lua.push(focusLua(mapping[shown]))
       if (focused && monitors[m].name !== focused.name) refocus = true
       else focusedActive = mapping[shown]
     }
-    if (refocus && focusedActive > 0) lua.push(focusLua(focusedActive))
+    if (refocus && focused) {
+      lua.push(monitorLua(focused.name))
+      if (focusedActive > 0) lua.push(focusLua(focusedActive))
+    }
+    lua.push("hl.config({ cursor = { no_warps = " + (root.noWarps ? "true" : "false") + " } })")
     silentMove.command = ["hyprctl", "eval", lua.join("; ")]
     silentMove.running = true
   }
