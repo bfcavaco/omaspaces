@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "bfcavaco.deskgrid",
   "name": "Deskgrid",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "bfcavaco",
   "description": "Deskgrid: Alt+Up workspace overview, like Mission Control: every monitor shows previews of its own workspaces",
   "kinds": ["service"],

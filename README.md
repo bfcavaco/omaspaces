@@ -2,7 +2,7 @@
 
 Workspace overview for the [Omarchy](https://omarchy.org) shell, like Mission Control:
 <kbd>Alt</kbd>+<kbd>↑</kbd> shows, on every monitor, previews of that monitor's workspaces.
-Arrows + <kbd>Enter</kbd> or a click switch; <kbd>Esc</kbd> or <kbd>Alt</kbd>+<kbd>↑</kbd> again close.
+Arrows + <kbd>Enter</kbd> or a click switch; <kbd>Delete</kbd> removes the selected workspace (its windows join the one before it, later ones move back a place); <kbd>Esc</kbd> or <kbd>Alt</kbd>+<kbd>↑</kbd> again close.
 
 ## Install
 
@@ -21,4 +21,4 @@ end, { dont_inhibit = true })
 
 Optional blur behind it (`looknfeel.lua`): a layer rule for namespace `^bfcavaco-deskgrid$`.
 
-IPC: `omarchy-shell bfcavaco.deskgrid toggle|open|close|left|right|up|down|commit|dump`.
+IPC: `omarchy-shell bfcavaco.deskgrid toggle|open|close|left|right|up|down|commit|shift|removeSelected|dump`.

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
@@ -16,6 +17,8 @@ import qs.Commons as Commons
 // Dragging a tile onto another tile of the same monitor (or Shift + arrows on
 // the selection) swaps the two workspaces' windows, so the workspace moves to
 // that position; the screen showing either of them follows its windows.
+// Delete removes the selected workspace: its windows join the one before it
+// and the later ones move back a place.
 Item {
   id: root
 
@@ -26,6 +29,9 @@ Item {
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   readonly property int slots: 10
+  // Tiles keep rounded corners and a soft shadow whatever Hyprland's own
+  // rounding is (Style.cornerRadius follows it and may be 0).
+  readonly property real tileRadius: Math.max(Style.cornerRadius, Style.space(14))
   readonly property int enterMs: 180
   readonly property int exitMs: 120
   // Leaving: the chosen workspace's tile grows to fill its monitor, as if
@@ -257,7 +263,8 @@ Item {
   // Columns, tile size for n workspace tiles on a screen.
   function layoutFor(n, screenWidth, screenHeight) {
     var gap = Style.space(28)
-    var labelH = Style.font.caption + Style.space(16)
+    // No caption under the tiles: the picture says it all.
+    var labelH = 0
     var maxW = screenWidth * 0.88
     var maxH = screenHeight * 0.78
     var aspect = screenHeight > 0 ? screenWidth / screenHeight : 16 / 9
@@ -499,6 +506,15 @@ Item {
       var slot = slotFor(monitorName, k)
       if (slot !== k) mapping[list[k].id] = list[slot].id
     }
+    moveWorkspaces(mapping, monitorName)
+  }
+
+  // Move every window of each workspace in `mapping` (id -> id) to the
+  // workspace it maps to, silently and in one go. A monitor showing one of
+  // them switches with its windows; the focused monitor stays focused.
+  // Every workspace receiving windows is pinned to `monitorName`: one that
+  // does not exist yet would otherwise be created on the focused monitor.
+  function moveWorkspaces(mapping, monitorName) {
     var moves = []
     var toplevels = Hyprland.toplevels.values
     for (var i = 0; i < toplevels.length; i++) {
@@ -514,6 +530,13 @@ Item {
     var lua = ["hl.animation({ leaf = \"workspaces\", enabled = false })"]
     for (var j = 0; j < moves.length; j++)
       lua.push("hl.dispatch(hl.dsp.window.move({ workspace = \"" + moves[j][1] + "\", follow = false, window = \"address:" + moves[j][0] + "\" }))")
+    var pinned = {}
+    for (var q = 0; q < moves.length; q++) {
+      var target = moves[q][1]
+      if (pinned[target] || !monitorName) continue
+      pinned[target] = true
+      lua.push("hl.dispatch(hl.dsp.workspace.move({ workspace = \"" + target + "\", monitor = \"" + monitorName + "\" }))")
+    }
 
     var focused = Hyprland.focusedMonitor
     var focusedActive = focused && focused.activeWorkspace ? focused.activeWorkspace.id : 0
@@ -629,6 +652,41 @@ Item {
     root.orderTo = -1
     if (moved) root.select(monitorName, to)
     Qt.callLater(function() { root.snapping = false })
+  }
+
+  // Delete: remove the selected workspace, as Mission Control removes a
+  // desktop. Its windows join the one before it (the one after, for the first
+  // tile) and every later workspace of the monitor's block moves back one
+  // place to close the gap. A guest (another block's workspace shown here)
+  // only hands its windows to the tile before it.
+  function remove() {
+    if (!root.open || root.orderDragging || root.orderSettling) return
+    if (!root.selShown) { root.selShown = true; return }
+    var list = root.boards[root.selMonitor] || []
+    var idx = root.selIndex
+    if (idx < 0 || idx >= list.length || list.length < 2) return
+    var removed = list[idx].id
+    var mon = Hyprland.monitors.values.filter(function(m) { return m.name === root.selMonitor })[0]
+    var block = mon && mon.activeWorkspace ? root.blockOf(mon.activeWorkspace.id) : root.blockOf(removed)
+    var mapping = {}
+    if (root.blockOf(removed) !== block) {
+      mapping[removed] = list[idx - 1].id
+    } else {
+      mapping[removed] = list[Math.max(idx - 1, 0)].id
+      for (var k = idx + 1; k < list.length; k++) {
+        if (root.blockOf(list[k].id) !== block) break
+        mapping[list[k].id] = list[k - 1].id
+      }
+    }
+    // Nothing to do: the last tile, empty, of a fixed slot.
+    var busy = false
+    for (var id in mapping) {
+      if (Number(id) === mapping[id]) { delete mapping[id]; continue }
+      busy = true
+    }
+    root.selIndex = Math.max(idx - 1, 0)
+    if (busy) moveWorkspaces(mapping, root.selMonitor)
+    rebuildTimer.restart()
   }
 
   // Shift + arrows: move the selected workspace one place, within its monitor.
@@ -754,6 +812,8 @@ Item {
     function commit(): void { root.commit() }
     // Move the selected workspace one place (dx, dy in tiles), as Shift + arrows.
     function shift(dx: int, dy: int): void { root.shift(dx, dy) }
+    // Remove the selected workspace, as Delete.
+    function removeSelected(): void { root.remove() }
     // Tests: keep the next leave's grown picture up for ms (max 5000).
     function testHold(ms: int): void { root.testHoldMs = Math.max(0, Math.min(5000, ms)) }
     function dump(): string {
@@ -861,6 +921,7 @@ Item {
           else if (key === Qt.Key_Right) { root.move(1, 0); event.accepted = true }
           else if (event.key === Qt.Key_Up) { root.move(0, -1); event.accepted = true }
           else if (event.key === Qt.Key_Down) { root.move(0, 1); event.accepted = true }
+          else if (event.key === Qt.Key_Delete) { root.remove(); event.accepted = true }
           else if (event.key === Qt.Key_Home) { root.edge(false); event.accepted = true }
           else if (event.key === Qt.Key_End) { root.edge(true); event.accepted = true }
           else if (event.key === Qt.Key_Tab) { root.move(1, 0); event.accepted = true }
@@ -950,18 +1011,60 @@ Item {
               NumberAnimation { duration: Style.duration(130); easing.type: Easing.OutBack; easing.overshoot: 1.4 }
             }
 
+            // A soft shadow under the picture: a rounded shape of the same
+            // size, blurred. Gone while leaving, as the picture grows.
+            Rectangle {
+              width: picture.width
+              height: picture.height
+              radius: root.tileRadius
+              color: "black"
+              opacity: root.entering ? 0 : 1
+              Behavior on opacity { NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.OutCubic } }
+              layer.enabled: true
+              layer.effect: MultiEffect {
+                shadowEnabled: true
+                shadowColor: "black"
+                shadowBlur: 1.0
+                blurMax: 48
+                shadowOpacity: 0.45
+                shadowVerticalOffset: Style.space(8)
+                autoPaddingEnabled: true
+              }
+            }
+
+            // The shape the picture is cut to.
+            Item {
+              id: pictureMask
+              width: picture.width
+              height: picture.height
+              visible: false
+              layer.enabled: true
+              Rectangle {
+                anchors.fill: parent
+                radius: root.tileRadius
+                color: "black"
+              }
+            }
+
             // The workspace, scaled down: wallpaper and its windows in place.
             Rectangle {
               id: picture
               width: win.grid.tileW
               height: win.grid.tileH
-              radius: Style.cornerRadius * (1 - tile.enterP)
+              radius: root.tileRadius * (1 - tile.enterP)
               color: Commons.Color.background
               clip: true
-              // The layer rounds the corners; while growing it would render at
-              // tile size and blur, so draw directly then.
+              // The layer cuts the corners round (clip alone cuts square);
+              // while growing it would render at tile size and blur, so draw
+              // directly then.
               layer.enabled: !tile.isTarget
               layer.smooth: true
+              layer.effect: MultiEffect {
+                maskEnabled: true
+                maskSource: pictureMask
+                maskThresholdMin: 0.5
+                maskSpreadAtMin: 1.0
+              }
               // From the tile's place in the window to the whole window (the
               // grid is unscaled while leaving).
               transform: [
@@ -1095,32 +1198,10 @@ Item {
               y: picture.y - height / 2 + picture.height / 2
               width: picture.width + border.width * 2
               height: picture.height + border.width * 2
-              radius: Style.cornerRadius + border.width
+              radius: root.tileRadius + border.width
               color: "transparent"
               border.width: Math.max(3, Style.space(3))
               border.color: root.activeColor
-            }
-
-            // How many windows. No number: the tiles' order already says it,
-            // and a number would visibly change as a workspace moves.
-            Column {
-              opacity: root.entering ? 0 : 1
-              Behavior on opacity { NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.OutCubic } }
-              anchors.top: picture.bottom
-              anchors.topMargin: Style.space(10)
-              anchors.horizontalCenter: picture.horizontalCenter
-              spacing: Style.space(2)
-
-              Text {
-                anchors.horizontalCenter: parent.horizontalCenter
-                textFormat: Text.PlainText
-                text: !tile.ws ? "" : (tile.ws.windows.length === 0 ? strings.t("empty")
-                  : strings.tn("windows", tile.ws.windows.length).arg(Commons.I18n.formatNumber(tile.ws.windows.length)))
-                color: Commons.Color.foreground
-                opacity: 0.6
-                font.family: Style.font.menuFamily
-                font.pixelSize: Style.font.caption
-              }
             }
 
             MouseArea {
