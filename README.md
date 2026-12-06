@@ -1,4 +1,4 @@
-# Deskgrid
+# Omaspaces
 
 Workspace overview for the [Omarchy](https://omarchy.org) shell, like Mission Control:
 <kbd>Alt</kbd>+<kbd>↑</kbd> shows, on every monitor, previews of that monitor's workspaces.
@@ -7,21 +7,21 @@ Arrows + <kbd>Enter</kbd> or a click switch; <kbd>Delete</kbd> removes the selec
 ## Install
 
 ```bash
-git clone https://github.com/bfcavaco/deskgrid ~/.config/omarchy/plugins/bfcavaco.deskgrid
-omarchy plugin enable bfcavaco.deskgrid
+git clone https://github.com/bfcavaco/omaspaces ~/.config/omarchy/plugins/bfcavaco.omaspaces
+omarchy plugin enable bfcavaco.omaspaces
 ```
 
 Hyprland binding (`~/.config/hypr/bindings.lua`):
 
 ```lua
 o.bind("ALT + UP", "Workspace overview", function()
-  hl.dispatch(hl.dsp.global("bfcavaco-deskgrid:toggle"))
+  hl.dispatch(hl.dsp.global("bfcavaco-omaspaces:toggle"))
 end, { dont_inhibit = true })
 ```
 
-Optional blur behind it (`looknfeel.lua`): a layer rule for namespace `^bfcavaco-deskgrid$`.
+Optional blur behind it (`looknfeel.lua`): a layer rule for namespace `^bfcavaco-omaspaces$`.
 
-IPC: `omarchy-shell bfcavaco.deskgrid toggle|open|close|left|right|up|down|commit|shift|removeSelected|dump`.
+IPC: `omarchy-shell bfcavaco.omaspaces toggle|open|close|left|right|up|down|commit|shift|removeSelected|dump`.
 
 Per-desktop wallpapers: tiles show the wallpaper chosen for each desktop in
 `~/.config/omarchy/workspace-backgrounds.json` (written by the background plugin),

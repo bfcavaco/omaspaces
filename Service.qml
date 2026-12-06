@@ -8,7 +8,7 @@ import qs.Commons
 import qs.Commons as Commons
 
 // Workspace overview, like Mission Control. ALT + UP calls the global shortcut
-// bfcavaco-deskgrid:toggle (see ~/.config/hypr/bindings.lua). Every monitor
+// bfcavaco-omaspaces:toggle (see ~/.config/hypr/bindings.lua). Every monitor
 // shows tiles for its own workspaces (the same list as the bar: slots 1-5 of
 // its block, any others that exist, then guests), each a scaled-down picture
 // of the workspace with its windows in place. Arrows move a selection across
@@ -877,15 +877,15 @@ Item {
   }
 
   GlobalShortcut {
-    appid: "bfcavaco-deskgrid"
+    appid: "bfcavaco-omaspaces"
     name: "toggle"
     description: "Workspace overview: open or close"
     onPressed: root.toggle()
   }
 
-  // For scripts and tests: omarchy-shell bfcavaco.deskgrid toggle
+  // For scripts and tests: omarchy-shell bfcavaco.omaspaces toggle
   IpcHandler {
-    target: "bfcavaco.deskgrid"
+    target: "bfcavaco.omaspaces"
     function toggle(): void { root.toggle() }
     function open(): void { if (!root.open) root.show() }
     function close(): void { root.hide() }
@@ -945,7 +945,7 @@ Item {
       anchors { top: true; left: true; bottom: true; right: true }
       exclusionMode: ExclusionMode.Ignore
       WlrLayershell.layer: WlrLayer.Overlay
-      WlrLayershell.namespace: "bfcavaco-deskgrid"
+      WlrLayershell.namespace: "bfcavaco-omaspaces"
       WlrLayershell.keyboardFocus: hasKeyboard ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
       // Dark enough for the labels to read over any app; Hyprland blurs what
