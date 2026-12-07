@@ -10,7 +10,8 @@
 # markers), a tokyo-night colors.toml, shell base-size 13 and workspace-backgrounds.json in the
 # instance's XDG folders, so the plugin's textures and spacing match the desktop's. Ends with
 # NESTED-1 focused on workspace 11 and the cursor invisible.
-#   usage: [HARNESS_INSTANCE=name] scene-m1.sh        then load-plugin.sh, tests, stop.sh
+#   usage: [HARNESS_INSTANCE=name] [HARNESS_SCENE_EXTRA=/path/more.lua] scene-m1.sh
+#     then load-plugin.sh, tests, stop.sh. HARNESS_SCENE_EXTRA: more Lua appended to scenes/m1.lua
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 for t in magick fc-match foot mpv; do command -v "$t" > /dev/null || die "$t is needed"; done
@@ -52,8 +53,15 @@ printf '[font]\nbase-size = 13\n' > "$XDGR/config/omarchy/shell.toml"
 } > "$XDGR/config/omarchy/workspace-backgrounds.json"
 note "scene data in $XDGR (wallpapers in $WP)"
 
-# 2. The nested instance with the scene's config.
-HARNESS_EXTRA="$HARNESS_SRC/scenes/m1.lua" "$HARNESS_SRC/start.sh" 3
+# 2. The nested instance with the scene's config (plus HARNESS_SCENE_EXTRA, more Lua for a test).
+extra="$HARNESS_SRC/scenes/m1.lua"
+if [[ -n ${HARNESS_SCENE_EXTRA:-} ]]; then
+  [[ -r $HARNESS_SCENE_EXTRA ]] || die "HARNESS_SCENE_EXTRA '$HARNESS_SCENE_EXTRA' is not readable"
+  mkdir -p "$H"
+  cat "$extra" "$HARNESS_SCENE_EXTRA" > "$H/scene-m1.lua"
+  extra="$H/scene-m1.lua"
+fi
+HARNESS_EXTRA="$extra" "$HARNESS_SRC/start.sh" 3
 
 # 3. Tools (built outside the repository).
 ensure_sceneclient
