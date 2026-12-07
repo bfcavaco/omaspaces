@@ -153,6 +153,57 @@ Item {
     onLoadFailed: root.wsBackgrounds = ({})
   }
 
+  // The desktop widgets (Omasense) are on every desktop, so every tile shows
+  // them, under the windows. A plugin cannot capture another's layer, so on
+  // each opening Omasense is asked for a picture of its cards; it writes
+  // snapshot.json once the pictures are saved, and until then the last ones
+  // stand in. Without Omasense (or an older one) nothing is drawn.
+  readonly property string widgetsSnapshotFile: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omasense/snapshot.json"
+  // { "<screen>": { url, x, y, w, h } }
+  property var widgetShots: ({})
+
+  property real widgetsStamp: 0
+  // The file is replaced, not rewritten (a watch would stay on the old one),
+  // so it is read again a few times after asking, until a new one is there.
+  FileView {
+    id: widgetsView
+    path: root.widgetsSnapshotFile
+    printErrors: false
+    onLoaded: {
+      var shots = ({})
+      try {
+        var data = JSON.parse(String(text() || "{}")) || {}
+        root.widgetsStamp = Number(data.stamp) || 0
+        var panels = data.shown ? (data.panels || {}) : {}
+        for (var name in panels) {
+          var p = panels[name]
+          if (!p || !p.file || !(p.w > 0) || !(p.h > 0)) continue
+          shots[name] = { url: "file://" + p.file + "?" + data.stamp, x: p.x, y: p.y, w: p.w, h: p.h }
+        }
+      } catch (e) {}
+      root.widgetShots = shots
+    }
+    onLoadFailed: root.widgetShots = ({})
+  }
+
+  Process {
+    id: widgetsSnapshot
+    command: ["omarchy-shell", "bfcavaco.omasense", "snapshot"]
+    onStarted: { widgetsPoll.asked = root.widgetsStamp; widgetsPoll.tries = 0 }
+    onExited: widgetsPoll.restart()
+  }
+  Timer {
+    id: widgetsPoll
+    property real asked: 0
+    property int tries: 0
+    interval: 60
+    repeat: true
+    onTriggered: {
+      widgetsView.reload()
+      if (root.widgetsStamp !== asked || ++tries >= 10) stop()
+    }
+  }
+
   function wallpaperUrlFor(id) {
     var entry = id > 0 ? root.wsBackgrounds[String(id)] : null
     var path = entry && entry.path ? String(entry.path) : ""
@@ -360,6 +411,7 @@ Item {
     Hyprland.refreshToplevels()
     Hyprland.refreshWorkspaces()
     wallpaperProbe.running = true
+    widgetsSnapshot.running = true
     build()
     var list = root.boards[root.focusedMonitorName] || []
     root.selMonitor = root.focusedMonitorName
@@ -1195,6 +1247,20 @@ Item {
                 // Decoding the wallpaper takes a moment: fade it in when ready.
                 opacity: status === Image.Ready ? (tile.isTarget ? 1 : 0.9) : 0
                 Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+              }
+
+              // The desktop widgets, where they sit on this screen.
+              Image {
+                readonly property var shot: root.widgetShots[win.screenName] || null
+                visible: !!shot && status === Image.Ready
+                x: shot ? shot.x * win.thumbScale : 0
+                y: shot ? shot.y * win.thumbScaleY : 0
+                width: shot ? shot.w * win.thumbScale : 0
+                height: shot ? shot.h * win.thumbScaleY : 0
+                source: shot ? shot.url : ""
+                asynchronous: true
+                smooth: true
+                mipmap: true
               }
 
               // Just moved: the photo of what this place showed, until the

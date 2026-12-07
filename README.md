@@ -26,3 +26,8 @@ IPC: `omarchy-shell bfcavaco.omaspaces toggle|open|close|left|right|up|down|comm
 Per-desktop wallpapers: tiles show the wallpaper chosen for each desktop in
 `~/.config/omarchy/workspace-backgrounds.json` (written by the background plugin),
 and a desktop's wallpaper moves with it when desktops are reordered or removed.
+
+Desktop widgets: with Omasense (1.2.12 or later) the tiles also show its cards,
+which sit on every desktop. On each opening the overview runs
+`omarchy-shell bfcavaco.omasense snapshot` and draws the pictures listed in
+`$XDG_RUNTIME_DIR/omasense/snapshot.json`.
