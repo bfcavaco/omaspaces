@@ -1,0 +1,7 @@
+#!/bin/sh
+# Harness stub: the nested compositor must never talk to the live session's
+# systemd / D-Bus. Any call is logged (in the harness instance's logs/) and ignored.
+if [ -n "${HARNESS_DIR:-}" ] && [ -d "$HARNESS_DIR/logs" ]; then
+  printf '%s pid=%s ppid=%s: %s %s\n' "$(date +%T.%N)" "$$" "$PPID" "$(basename "$0")" "$*" >> "$HARNESS_DIR/logs/stub-calls.log"
+fi
+exit 0

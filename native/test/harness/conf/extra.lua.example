@@ -1,0 +1,13 @@
+-- Give a copy to start.sh with HARNESS_EXTRA=/path/extra.lua: it becomes
+-- <instance>/conf/extra.lua, loaded last by the nested conf/hyprland.lua.
+-- Not watched for changes: edit <instance>/conf/extra.lua, then hctl.sh reload.
+
+-- Put the standard test clients on fixed workspaces (no launch race).
+hl.window_rule({ name = "harness-mpv-ws21", match = { class = "^harness-mpv$" }, workspace = "21" })
+hl.window_rule({ name = "harness-foot-ws11", match = { class = "^harness-foot$" }, workspace = "11" })
+
+-- Hide the software cursor (headless outputs draw it into every capture).
+-- hl.config({ cursor = { invisible = true } })
+
+-- Load a test plugin into the NESTED instance at startup (or use load-plugin.sh).
+-- hl.plugin.load("/home/<user>/.local/lib/hyprland/omaspaces-native-<id>.so")
