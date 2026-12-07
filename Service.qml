@@ -175,6 +175,85 @@ Item {
   readonly property string widgetsSnapshotFile: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omasense/snapshot.json"
   // { "<screen>": { url, x, y, w, h } }
   property var widgetShots: ({})
+  // Omasense's frosted glass: on unless its settings turn blur off. The
+  // look of Hyprland's decoration:blur, read at load.
+  property bool widgetsBlur: true
+  property real glassRadius: 192
+  property real glassBrightness: 0.75
+  property real glassSaturation: 0.0
+  // Hyprland draws each window's border (and rounds it) outside the window;
+  // the window pictures don't have it, so the tiles draw it, read at load.
+  property int borderSize: 2
+  property real windowRounding: 6
+  property color activeBorder: "#ff5e5ce6"
+  property color inactiveBorder: "#aa595959"
+  Process {
+    running: true
+    command: ["sh", "-c", "for o in general:border_size decoration:rounding general:col.active_border general:col.inactive_border; do hyprctl -j getoption $o; echo; done"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var objs = String(text).match(/\{[^}]*\}/g) || []
+        for (var i = 0; i < objs.length; i++) {
+          try {
+            var o = JSON.parse(objs[i])
+            var first = o.gradient ? String(o.gradient).split(" ")[0] : ""
+            if (o.option === "general:border_size") root.borderSize = o.int
+            else if (o.option === "decoration:rounding") root.windowRounding = o.int
+            else if (o.option === "general:col.active_border" && first.length === 8) root.activeBorder = "#" + first
+            else if (o.option === "general:col.inactive_border" && first.length === 8) root.inactiveBorder = "#" + first
+          } catch (e) {}
+        }
+      }
+    }
+  }
+  // The window with the active border: the one Hyprland focuses now, or,
+  // while leaving, the one it will focus on the workspace chosen.
+  function activeWindowAddress() {
+    var list = root.boards[root.selMonitor] || []
+    var id = root.entering ? root.targets[root.selMonitor] : 0
+    var best = null
+    for (var name in root.boards) {
+      var b = root.boards[name]
+      for (var k = 0; k < b.length; k++) {
+        if (id > 0 && b[k].id !== id) continue
+        for (var i = 0; i < b[k].windows.length; i++) {
+          var w = b[k].windows[i]
+          if (!best || w.focus < best.focus) best = w
+        }
+      }
+    }
+    return best ? best.address : ""
+  }
+  readonly property string activeAddress: activeWindowAddress()
+  FileView {
+    path: Quickshell.env("HOME") + "/.config/omasense/settings.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      try { root.widgetsBlur = (JSON.parse(String(text() || "{}")) || {}).blur !== false }
+      catch (e) { root.widgetsBlur = true }
+    }
+  }
+  Process {
+    running: true
+    command: ["sh", "-c", "for o in size passes brightness vibrancy enabled; do hyprctl -j getoption decoration:blur:$o; echo; done"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var parts = String(text).split(/\n\s*\n|\n(?=\{)/)
+        var v = {}
+        var names = ["size", "passes", "brightness", "vibrancy", "enabled"]
+        var objs = String(text).match(/\{[^}]*\}/g) || []
+        for (var i = 0; i < objs.length && i < names.length; i++) {
+          try { var o = JSON.parse(objs[i]); v[names[i]] = o.int !== undefined ? o.int : o.float } catch (e) {}
+        }
+        if (v.size > 0 && v.passes > 0) root.glassRadius = v.size * Math.pow(2, v.passes)
+        if (v.brightness > 0) root.glassBrightness = v.brightness
+        if (v.vibrancy !== undefined) root.glassSaturation = v.vibrancy
+        if (v.enabled === 0) root.widgetsBlur = false
+      }
+    }
+  }
 
   property real widgetsStamp: 0
   // The file is replaced, not rewritten (a watch would stay on the old one),
@@ -384,6 +463,10 @@ Item {
         // Lower focusHistoryID = more recently focused: draw those last (on top),
         // floating windows above tiled ones.
         z: (ipc.floating ? 1000 : 0) + (ipc.fullscreen ? 2000 : 0) + (500 - Math.min(500, Number(ipc.focusHistoryID) || 0)),
+        focus: Number(ipc.focusHistoryID) || 0,
+        fullscreen: !!ipc.fullscreen,
+        // Omarchy's o.transparent_window(): 0.985 focused, 0.96 not.
+        transparent: (ipc.tags || []).some(function(tag) { return String(tag).indexOf("transparent-window") === 0 }),
         icon: iconFor(appId)
       })
     }
@@ -449,6 +532,8 @@ Item {
     Hyprland.refreshWorkspaces()
     wallpaperProbe.running = true
     widgetsSnapshot.running = true
+    resetTimer.stop()
+    root.entering = false
     root.waitingCaptures = 0
     root.revealGo = false
     root.revealing = false
@@ -1026,14 +1111,25 @@ Item {
   }
 
   Timer {
-    id: closeTimer
+    id: resetTimer
+    interval: 100
     onTriggered: {
-      if (root.open) return
-      root.mapped = false
+      if (root.mapped) return
       root.entering = false
       root.endReveal()
       root.targets = ({})
       root.boards = ({})
+    }
+  }
+
+  Timer {
+    id: closeTimer
+    onTriggered: {
+      if (root.open) return
+      // Hide first; the grown picture keeps its state until the surfaces
+      // are gone (reset in the same frame, it was drawn shrinking once).
+      root.mapped = false
+      resetTimer.restart()
       var id = root.pendingWorkspace
       root.pendingWorkspace = 0
       if (id > 0) Qt.callLater(function() { if (!root.isShown(id)) root.switchTo(id) })
@@ -1383,6 +1479,7 @@ Item {
               ]
 
               Image {
+                id: thumbWallpaper
                 anchors.fill: parent
                 source: root.wallpaperUrlFor(tile.ws ? tile.ws.id : 0)
                 sourceSize: win.thumbWallpaperSize
@@ -1425,9 +1522,62 @@ Item {
                 smooth: true
               }
 
+              // The frosted glass Hyprland draws behind the widgets' cards (their
+              // layer is blurred, ignore_alpha 0.05): the wallpaper blurred,
+              // dimmed and saturated as decoration:blur does, cut to the cards.
+              // Without it the picture changed as the real desktop took over.
+              Item {
+                id: widgetsGlass
+                anchors.fill: parent
+                visible: widgetsPicture.visible && root.widgetsBlur
+                layer.enabled: visible
+                layer.smooth: true
+                layer.effect: MultiEffect {
+                  maskEnabled: true
+                  maskSource: widgetsMask
+                  maskThresholdMin: 0.05
+                  maskSpreadAtMin: 0.0
+                }
+                MultiEffect {
+                  anchors.fill: parent
+                  source: thumbWallpaper
+                  autoPaddingEnabled: false
+                  blurEnabled: true
+                  blur: 1.0
+                  blurMax: 64
+                  // Hyprland's radius (size x 2^passes, in screen pixels) at
+                  // this tile's scale.
+                  blurMultiplier: Math.max(0, root.glassRadius * win.thumbScale / 64 - 1)
+                  saturation: root.glassSaturation
+                }
+                Rectangle {
+                  anchors.fill: parent
+                  color: "black"
+                  opacity: 1 - root.glassBrightness
+                }
+              }
+              Item {
+                id: widgetsMask
+                anchors.fill: parent
+                visible: false
+                layer.enabled: widgetsGlass.visible
+                Image {
+                  readonly property var shot: widgetsPicture.shot
+                  x: widgetsPicture.x
+                  y: widgetsPicture.y
+                  width: widgetsPicture.width
+                  height: widgetsPicture.height
+                  source: widgetsPicture.source
+                  retainWhileLoading: true
+                  asynchronous: true
+                  smooth: true
+                }
+              }
+
               // The desktop widgets, where they sit on this screen: over the
               // wallpaper (the full-size one too), under the windows.
               Image {
+                id: widgetsPicture
                 readonly property var shot: root.widgetShots[win.screenName] || null
                 // Loading a newer picture it still paints the last one.
                 visible: !!shot && (status === Image.Ready || (status === Image.Loading && implicitWidth > 0))
@@ -1469,6 +1619,25 @@ Item {
                   width: w.w * win.thumbScale
                   height: w.h * win.thumbScaleY
 
+                  // Hyprland's border, outside the window and rounded. Drawn at
+                  // the window's own size and scaled with it: a border under a
+                  // pixel wide is dropped, and the tile that grows to the screen
+                  // must end with it whole.
+                  Rectangle {
+                    visible: root.borderSize > 0 && !thumb.w.fullscreen
+                    readonly property real bw: root.borderSize
+                    x: -bw * win.thumbScale
+                    y: -bw * win.thumbScaleY
+                    width: thumb.w.w + bw * 2
+                    height: thumb.w.h + bw * 2
+                    transform: Scale { xScale: win.thumbScale; yScale: win.thumbScaleY }
+                    radius: root.windowRounding + root.borderSize
+                    color: "transparent"
+                    antialiasing: true
+                    border.width: bw
+                    border.color: thumb.w.address === root.activeAddress ? root.activeBorder : root.inactiveBorder
+                  }
+
                   // The app's icon stands in only for a window whose picture
                   // doesn't come: a capture takes a moment to arrive, and the
                   // icon flashed up in its place every time.
@@ -1495,14 +1664,43 @@ Item {
                     }
                   }
 
+                  // Hyprland's rounded corners, cut at the window's own size
+                  // on the tile that grows to the screen (on a small tile they
+                  // are under a pixel).
+                  readonly property bool rounded: tile.big && root.windowRounding > 0 && !w.fullscreen
+                  Item {
+                    id: roundMask
+                    visible: false
+                    width: thumb.renderW
+                    height: thumb.renderH
+                    layer.enabled: thumb.rounded
+                    Rectangle {
+                      anchors.fill: parent
+                      radius: root.windowRounding * thumb.renderW / thumb.w.w
+                      antialiasing: true
+                    }
+                  }
+                  Component {
+                    id: roundEffect
+                    MultiEffect {
+                      maskEnabled: true
+                      maskSource: roundMask
+                      maskThresholdMin: 0.5
+                      maskSpreadAtMin: 1.0
+                    }
+                  }
+
                   Item {
                     visible: shot.hasContent
                     width: thumb.renderW
                     height: thumb.renderH
+                    // The window's own opacity, as Hyprland draws it.
+                    opacity: thumb.w.transparent ? (thumb.w.address === root.activeAddress ? 0.985 : 0.96) : 1
                     transform: Scale { xScale: thumb.width / thumb.renderW; yScale: thumb.height / thumb.renderH }
-                    layer.enabled: shot.hasContent && !tile.big
-                    layer.mipmap: true
+                    layer.enabled: shot.hasContent && (!tile.big || thumb.rounded)
+                    layer.mipmap: !tile.big
                     layer.smooth: true
+                    layer.effect: thumb.rounded ? roundEffect : null
 
                     ScreencopyView {
                       id: shot

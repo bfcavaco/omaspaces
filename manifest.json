@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "bfcavaco.omaspaces",
   "name": "Omaspaces",
-  "version": "1.6.2",
+  "version": "1.7.0",
   "author": "bfcavaco",
   "description": "Omaspaces: Alt+Up workspace overview, like Mission Control: every monitor shows previews of its own workspaces",
   "kinds": ["service"],
