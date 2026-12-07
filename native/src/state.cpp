@@ -170,23 +170,35 @@ OMASPACES_NS {
         };
         setCurve(g->opt.openBezier.get(), g->openCurveSrc, g->openCurve, "open_bezier");
         setCurve(g->opt.closeBezier.get(), g->closeCurveSrc, g->closeCurve, "close_bezier");
+        // M2 experiments (§5.6): registered so a config may already name them, not acted on yet.
+        if (g->opt.prewarmOnAlt.get() != 0)
+            logOnce("prewarm_on_alt", "plugin:omaspaces:prewarm_on_alt is an M2 experiment and does nothing in this build");
+        if (g->opt.keepVideoAwake.get() != 0)
+            logOnce("keep_video_awake", "plugin:omaspaces:keep_video_awake is an M2 experiment and does nothing in this build");
+        if (g->opt.damage.get() != "full")
+            logOnce("damage", "plugin:omaspaces:damage = commit is M2; this build always damages in full while open");
     }
 
     bool toggle(std::optional<bool> want, const char* source) noexcept {
         return guardedOr("toggle", false, [&]() -> bool {
             if (!g)
                 return false;
-            const auto  now = Time::steadyNow();
-            const auto  t0  = keyAnchor(now);
-            const char* why = nullptr;
-            if (g->broken)
-                why = "broken";
-            else if (locked())
-                why = "locked";
-            else if (directScanout() != 0)
-                why = "direct_scanout";
-            else if (compat::qmlOverlayMapped())
-                why = "qml_overlay";
+            const auto now = Time::steadyNow();
+            const auto t0  = keyAnchor(now);
+            // Only an open (from CLOSED, or a reversal of CLOSING) is declined: a close always
+            // goes through, or the bind would open QML on top of a closing native overview.
+            const bool  opens = (g->state == EState::CLOSED || g->state == EState::CLOSING) && want != false;
+            const char* why   = nullptr;
+            if (opens) {
+                if (g->broken)
+                    why = "broken";
+                else if (locked())
+                    why = "locked";
+                else if (directScanout() != 0)
+                    why = "direct_scanout";
+                else if (compat::qmlOverlayMapped())
+                    why = "qml_overlay";
+            }
             ++g->toggles;
             tlog("toggle", "source={} want={} state={} anchor={} key_age_ms={:.3f} declined={} e={:.5f}", source,
                  want ? (*want ? "open" : "close") : "toggle", stateName(g->state), ns(t0), msBetween(t0, now), why ? why : "-",
@@ -263,27 +275,60 @@ OMASPACES_NS {
         enter(EState::CLOSING, /*announce=*/false); // the pump stops (§7.5)
     }
 
-    void commit(const SSelection& s) {
+    void closeOverview(const char* why) {
+        if (!openish())
+            return;
         const auto now = Time::steadyNow();
-        g->big         = activePerMonitor();
+        const auto t0  = keyAnchor(now);
+        tlog("close", "why={} state={} e={:.5f}", why ? why : "?", stateName(g->state), g->zoom.value(t0));
+        g->big = activePerMonitor();
+        beginClose(t0);
+        damageAll();
+    }
+
+    void commit(const SSelection& s) {
+        if (!openish())
+            return;
+        const auto now    = Time::steadyNow();
+        const auto t0     = keyAnchor(now);
+        const auto before = activePerMonitor();
+        // The pointer grab goes now (the key handler waits for the deferred release): a seat grab
+        // refuses keyboard focus to every surface it does not hold, so the switch below could not
+        // focus the target's window. Our mouse listeners still cancel motion until the release.
+        input::dropPointerGrab();
+        g->big            = before;
         g->big[s.monitor] = s.workspace;
-        if (actions::switchTo(s.monitor, s.workspace)) {
-            g->switched.insert(s.monitor);
-            g->coverUntil = now + std::chrono::milliseconds(actions::wsAnimMs() + 30);
-        }
-        tlog("commit", "mon={} ws={} switched={}", s.monitor, s.workspace, g->switched.contains(s.monitor) ? 1 : 0);
-        beginClose(keyAnchor(now));
+        // CLOSING before the switch: what the switch sets off (the pointer warp, the refocus, the
+        // workspace bus events) neither moves the selection nor re-asserts (§9.3).
+        beginClose(t0);
+        const int  anim     = actions::wsAnimMs();
+        const bool switched = actions::switchTo(s.monitor, s.workspace);
+        // Close onto what every monitor really shows now (a workspace rule can put a new
+        // workspace on another monitor); the M1 cover (§9.4) holds every monitor that changed.
+        const auto after = activePerMonitor();
+        g->big           = after;
+        for (const auto& [mon, ws] : after)
+            if (const auto it = before.find(mon); it == before.end() || it->second != ws)
+                g->switched.insert(mon);
+        if (!g->switched.empty())
+            g->coverUntil = now + std::chrono::milliseconds(anim + 30);
+        tlog("commit", "mon={} ws={} switched={} monitors_switched={} cover_ms={}", s.monitor, s.workspace, switched ? 1 : 0, g->switched.size(),
+             g->coverUntil ? msBetween(now, *g->coverUntil) : 0.F);
         damageAll();
     }
 
     void select(const SSelection& s, Time::steady_tp t) {
         if (s == g->sel)
             return;
-        if (s.monitor != g->sel.monitor || s.workspace != g->sel.workspace) {
-            g->selPrev     = g->sel;
-            g->selPrevZoom = g->selZoom;
-            g->selPrevZoom.retarget(1, t, dur(kSelectMs), ECurve::OUT_BACK);
-            g->selZoom = SAnim{.from = 1, .to = kSelZoom, .durMs = dur(kSelectMs), .start = t, .kind = ECurve::OUT_BACK};
+        const bool sameTile = s.monitor == g->sel.monitor && s.workspace == g->sel.workspace;
+        if (!sameTile || s.shown != g->sel.shown) {
+            if (g->sel.shown) { // the old one shrinks back from where it is
+                g->selPrev     = g->sel;
+                g->selPrevZoom = g->selZoom;
+                g->selPrevZoom.retarget(1, t, dur(kSelectMs), ECurve::OUT_BACK);
+            }
+            if (s.shown)
+                g->selZoom = SAnim{.from = 1, .to = kSelZoom, .durMs = dur(kSelectMs), .start = t, .kind = ECurve::OUT_BACK};
         }
         const MONITORID old = g->sel.monitor;
         g->sel              = s;
@@ -291,6 +336,55 @@ OMASPACES_NS {
             retargetGreys(t, dur(kGreyMs), false);
         tlog("select", "mon={} ws={} index={} shown={}", s.monitor, s.workspace, s.lastIndex, s.shown ? 1 : 0);
         damageAll();
+    }
+
+    void onMonitorAdded(const PHLMONITOR& mon) {
+        if (!g || !mon || g->state == EState::CLOSED)
+            return;
+        if (mon->m_activeWorkspace)
+            if (const auto id = mon->m_activeWorkspace->numberedID(); id && *id > 0)
+                g->big[mon->m_id] = *id;
+        auto& f            = frameOf(mon);
+        f.postsWithoutDraw = 0;
+        f.grey             = SAnim::constant(g->state == EState::CLOSING || mon->m_id == g->sel.monitor ? 0.F : 1.F);
+        tlog("monitor", "added={} state={} big={}", mon->m_name, stateName(g->state), g->big.contains(mon->m_id) ? static_cast<int64_t>(g->big[mon->m_id]) : -1);
+        damageAll();
+    }
+
+    void onMonitorRemoved(const PHLMONITOR& mon) {
+        if (!g || !mon)
+            return;
+        g->frames.erase(mon->m_id);
+        g->big.erase(mon->m_id);
+        g->switched.erase(mon->m_id);
+        if (g->state == EState::CLOSED)
+            return;
+        PHLMONITOR next;
+        int        usable = 0;
+        for (const auto& m : State::monitorState()->monitors()) {
+            if (!m || m.get() == mon.get() || m->m_isUnsafeFallback || !m->m_enabled)
+                continue;
+            ++usable;
+            if (!next)
+                next = m;
+        }
+        tlog("monitor", "removed={} state={} usable_left={}", mon->m_name, stateName(g->state), usable);
+        if (usable == 0) {
+            cancelNow(false, "no monitor left");
+            return;
+        }
+        if (g->sel.monitor != mon->m_id)
+            return;
+        // §10.5: the selection moves to the focused monitor (or the first usable one).
+        if (const auto f = Desktop::focusState()->monitor(); f && f.get() != mon.get() && !f->m_isUnsafeFallback)
+            next = f;
+        SSelection s;
+        s.monitor = next->m_id;
+        if (next->m_activeWorkspace)
+            if (const auto id = next->m_activeWorkspace->numberedID(); id)
+                s.workspace = *id;
+        s.shown = g->sel.shown;
+        select(s, Time::steadyNow());
     }
 
     void tick(Time::steady_tp t) {

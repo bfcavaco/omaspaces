@@ -114,11 +114,22 @@ OMASPACES_NS {
     // OPENING/OPEN -> CLOSING towards big (targets), anchored at t0.
     void beginClose(Time::steady_tp t0);
 
-    // Enter, Space, click on tile s (stage 2): switch now, then close towards it.
+    // Escape (and a commit with nothing to commit): OPENING/OPEN -> CLOSING towards the active
+    // workspaces, anchored at the key.
+    void closeOverview(const char* why);
+
+    // Enter, Space, a click on tile s: switch now (§9.3), then close towards it.
     void commit(const SSelection& s);
 
-    // Move the selection (stage 2: arrows, Tab, hover), animating the zoom and the greys from t.
+    // Move the selection (arrows, Tab, hover), animating the zoom and the greys from t. A
+    // selection that is no longer shown (the pointer over empty space) shrinks back.
     void select(const SSelection& s, Time::steady_tp t);
+
+    // Monitor added or removed while not CLOSED (§10.5): the new monitor gets its origin tile and
+    // grey; without the selection's monitor, the selection moves to the focused (or first) monitor;
+    // with no usable monitor left, CANCELLED.
+    void onMonitorAdded(const PHLMONITOR& mon);
+    void onMonitorRemoved(const PHLMONITOR& mon);
 
     // RENDER_BEGIN, at the frame's predicted presentation time: due transitions.
     void tick(Time::steady_tp t);

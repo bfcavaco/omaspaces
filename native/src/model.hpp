@@ -10,7 +10,7 @@ OMASPACES_NS {
         MONITORID monitor   = MONITOR_INVALID;
         WsNum     workspace = 0;
         int       lastIndex = 0;    // index in its board when last seen: the fallback if the id goes away
-        bool      shown     = true; // false after the pointer moved to empty space (stage 2)
+        bool      shown     = true; // false after the pointer moved to empty space
         bool      operator==(const SSelection&) const = default;
     };
 
@@ -63,9 +63,9 @@ OMASPACES_NS {
     // Fills f.board and f.plan for the frame presented at t.
     void planFrame(const PHLMONITOR& mon, SMonFrame& f, Time::steady_tp t);
 
-    // The tile under a global position, from each monitor's last plan (topmost first). Stage 2: pointer.
+    // The tile under a global position, from each monitor's last plan (topmost first): the pointer.
     std::optional<SSelection> tileAt(const Vector2D& global);
 
-    // Is ws on any monitor's current board? (stage 2: re-assert)
+    // Is ws on any monitor's current board? (the re-assert)
     bool onAnyBoard(const PHLWORKSPACE& ws);
 }

@@ -4,20 +4,34 @@ A Hyprland 0.57.2 plugin (C++) that draws the Omaspaces workspace overview insid
 the compositor, in place of the QML overlay of the Omarchy shell plugin in the
 folder above. The windows in the tiles are Hyprland's own live surfaces, drawn
 scaled into each tile during the normal render pass: they stay live (videos keep
-playing; keeping hidden workspaces awake is stage 2), there are no screenshots to
-wait for, and the zoom is a pure function of time anchored to the key press, so a
-quick double Alt+Up leaves nothing behind.
+playing, hidden workspaces included, while the overview is open), there are no
+screenshots to wait for, and the zoom is a pure function of time anchored to the
+key press, so a quick double Alt+Up leaves nothing behind.
 
-Status: **stage 1 (foundation)**. The rendering core of M1 works and is tested in
-the nested harness: live mosaic on every monitor, time-anchored zoom with
-reversals, scrim with blur, wallpaper textures, live layers, shadows, the active
-frame, culling, the drawn-or-cancel watchdog, lock handling, unload while open.
-Still stubs (stage 2): keeping hidden workspaces awake (`src/live.cpp`), the
-keyboard and pointer grab (`src/input.cpp`), switching to the selected workspace
-(`src/actions.cpp`), `load.sh` / `unload.sh`.
+Status: **M1 behaviour (stage 2)**, tested in the nested harness. Stage 1: live
+mosaic on every monitor, time-anchored zoom with reversals, scrim with blur,
+wallpaper textures, live layers, shadows, the active frame, culling, the
+drawn-or-cancel watchdog. Stage 2:
+
+- liveness (`src/live.cpp`): the hidden workspaces of every board are woken at the
+  toggle and get frame callbacks once per refresh at their monitor's RENDER_POST
+  while OPENING/OPEN (never the visible ones); Hyprland's suspension is re-asserted
+  away after workspace and window events (and at every key, before the binds run)
+  and handed back at CLOSED. Measured: mpv, foot, Chrome and conflog in hidden
+  tiles at 60 fps, Chrome's first frame within a refresh of the key;
+- input (`src/input.cpp`): a seat key handler (binds keep working; only unbound
+  presses reach the overview; keysyms through the keyboard's own xkb state; key
+  repeat), an empty pointer grab, hover after 2 px, click to commit (never over
+  layers 2/3), the cursor override;
+- actions (`src/actions.cpp`): arrows, Tab, Home/End and Alt+Left/Right across
+  monitors, Return/Space/click commit, the switch without Hyprland's slide (also
+  to a workspace that does not exist yet), the M1 cover;
+- safety: the lock cancels at once (keys go to the lock screen), a mapped QML
+  overlay (`bfcavaco-omaspaces` layer) cancels and declines, outputs added and
+  removed in every state, config reload, unload and `exit` while open.
 
 Nothing here touches the live session. Build and test only in the nested harness
-(`test/harness`); the live session gets a build only through `load.sh` (stage 2),
+(`test/harness`); the live session gets a build only through `load.sh`,
 after the user's OK.
 
 ## Tree
@@ -36,7 +50,9 @@ after the user's OK.
 | `src/assets.*` | theme, spacing scale, wallpaper and shadow textures (decoded on a worker thread) |
 | `src/options.*` | typed plugin options |
 | `src/compat.*` | Lua functions, hyprctl command, Socket2 and bus events, QML overlay detection |
-| `src/live.*`, `src/input.*`, `src/actions.*` | stage 2 interfaces, already called from the state machine |
+| `src/live.*` | wake, pump, re-assert and hand back the hidden board workspaces |
+| `src/input.*` | key handler, key repeat, pointer grab, hover and click |
+| `src/actions.*` | selection moves, commit, switch without slide |
 | `test/harness/` | nested headless Hyprland for tests (see its README) |
 | `test/tools/`, `test/pages/` | test clients and pages |
 
@@ -104,23 +120,27 @@ Options (`hl.config({ plugin = { omaspaces = { name = value } } })`):
 | `backdrop_blur` | 1 | 0 off, 1 live blur, 2 xray |
 | `render_margin_ms` | -1 | presentation prediction margin; -1 = from Hyprland's render times |
 | `debug_timing` | 0 | 1 writes `timing.log` |
-| `live_hidden`, `small_tile_hz`, `prewarm_on_alt`, `keep_video_awake`, `damage` | | stage 2 |
+| `live_hidden` | 1 | wake and pump the hidden tile workspaces while open |
+| `small_tile_hz` | 0 | 0 = full rate; else the hidden tiles get frame callbacks at this rate while OPENING |
+| `prewarm_on_alt`, `keep_video_awake`, `damage` | 0, 0, `full` | M2 experiments: accepted, no effect yet (logged once) |
 
 ## Timing log
 
 With `debug_timing = 1`, one event per line, `<CLOCK_MONOTONIC ns> <event> key=value ...`,
 in `$XDG_STATE_HOME/omaspaces/timing.log` (inside `HARNESS_DIR` when that is set; never
 outside it). Events: `key` (stamp of every key press), `toggle`, `state`, `commit`,
-`select`, `closed`, `cancel`, `broken`, `watchdog`, `begin` (render start, predicted
-presentation time `t`, `lead_ms`, `e`), `draw` (stage, tiles drawn and culled, pre-blurs
-before and after our nested calls, CPU time), `post`, `presented`, `assets`, `input`,
-`switch`, `load`, `unload`. Capped at 128 MB.
+`select`, `close`, `closed`, `cancel`, `broken`, `watchdog`, `begin` (render start,
+predicted presentation time `t`, `lead_ms`, `e`), `draw` (stage, tiles drawn and culled,
+pre-blurs before and after our nested calls, CPU time), `post`, `presented`, `assets`,
+`input` (take/release), `keyact` and `keyrel` (keys the handler got), `repeat`, `button`,
+`focusfix`, `pump` (workspaces, windows and surfaces given frame callbacks, how many were
+suspended), `reassert`, `handback`, `monitor`, `switch`, `load`, `unload`. Capped at 128 MB.
 
 ## Recovery
 
-- `touch ~/.local/state/omaspaces/native-disabled`, also from a TTY: `load.sh` (stage 2)
+- `touch ~/.local/state/omaspaces/native-disabled`, also from a TTY: `load.sh`
   then loads nothing at the next login, and Alt+Up stays with the QML overlay.
-- `unload.sh` (stage 2) unloads the loaded build at once.
+- `unload.sh` unloads the loaded build at once.
 - The plugin writes `<id> <instance>` to `~/.local/state/omaspaces/clean-exit` when it is
   unloaded and when Hyprland exits; `load.sh` uses it to detect a crash loop.
 - Inside the plugin: an exception in any entry point cancels the overview; three mark it

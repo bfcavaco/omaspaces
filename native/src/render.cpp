@@ -20,6 +20,18 @@ OMASPACES_NS {
     };
     template struct SPassElementsAccess<&Render::CRenderPass::m_passElements>;
 
+    // The cursor override in force (dump: "restored at CLOSED"), read-only, same access.
+    struct SCursorShapeTag {
+        friend auto cursorShapeMember(SCursorShapeTag);
+    };
+    template <auto MEMBER>
+    struct SCursorShapeAccess {
+        friend auto cursorShapeMember(SCursorShapeTag) {
+            return MEMBER;
+        }
+    };
+    template struct SCursorShapeAccess<&Pointer::Cursor::CShapeOverrideController::m_overrideShape>;
+
     namespace {
         int countIn(Render::CRenderPass& pass) {
             int n = 0;
@@ -239,7 +251,7 @@ OMASPACES_NS {
                             markBroken("two frames without the draw stage");
                             break;
                         }
-                        if (g->state != EState::CLOSING)
+                        if (openish()) // the pump stops at CLOSING (§7.5)
                             live::pump(ev.monitor, Time::steadyNow(), false);
                         g_pHyprRenderer->damageMonitor(ev.monitor); // M1: every refresh is rendered while open
                         break;
@@ -265,16 +277,18 @@ OMASPACES_NS {
         void detachMonitor(const PHLMONITOR& mon) {
             if (!g || !mon)
                 return;
-            g->frames.erase(mon->m_id);
-            g->big.erase(mon->m_id);
-            if (g->state != EState::CLOSED && State::monitorState()->monitors().size() <= 1)
-                cancelNow(false, "no monitor left");
+            onMonitorRemoved(mon); // drops the frame data (its presented listener too)
         }
 
         std::string dump() {
-            std::string out = std::format("state={} serial={} broken={} e_now={:.5f} toggles={} draws={} nested_preblurs={} culled={} wakes={} pumps={} keys={}\n",
+            std::string out = std::format("state={} serial={} broken={} e_now={:.5f} toggles={} draws={} nested_preblurs={} culled={} closed_pending={} announced={}\n",
                                           stateName(g->state), g->serial, g->broken ? 1 : 0, g->state == EState::CLOSED ? 1.F : g->zoom.value(Time::steadyNow()),
-                                          g->toggles, g->draws, g->nestedPreBlurs, g->culledTiles, g->live.wakes, g->live.pumps, g->input.keysStamped);
+                                          g->toggles, g->draws, g->nestedPreBlurs, g->culledTiles, g->closedPending ? 1 : 0, g->announced ? 1 : 0);
+            const std::string& shape = (*Pointer::Cursor::overrideController).*cursorShapeMember(SCursorShapeTag{});
+            std::format_to(std::back_inserter(out), "selection mon={} ws={} index={} shown={} cursor_override={}\n", g->sel.monitor, g->sel.workspace, g->sel.lastIndex,
+                           g->sel.shown ? 1 : 0, shape.empty() ? std::string{"-"} : shape);
+            out += live::describe();
+            out += input::describe();
             out += g->assets.describe();
             for (const auto& m : State::monitorState()->monitors()) {
                 if (!m)

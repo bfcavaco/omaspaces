@@ -77,6 +77,7 @@ OMASPACES_NS {
                 if (g)
                     guarded("monitor added", [&] {
                         render::attachMonitor(m);
+                        onMonitorAdded(m);
                         g->assets.request("monitor added");
                     });
             }));
@@ -91,19 +92,19 @@ OMASPACES_NS {
             // Hyprland re-runs updateSuspendedStates inside these (F26); live::reassert answers in the same call.
             L.emplace_back(ev.workspace.active.listen([](const PHLWORKSPACE&) {
                 if (g)
-                    guarded("reassert", [] { live::reassert(); });
+                    guarded("reassert", [] { live::reassert("workspace.active"); });
             }));
             L.emplace_back(ev.workspace.specialActive.listen([](const PHLWORKSPACE&, const PHLMONITOR&) {
                 if (g)
-                    guarded("reassert", [] { live::reassert(); });
+                    guarded("reassert", [] { live::reassert("workspace.specialActive"); });
             }));
             L.emplace_back(ev.workspace.moveToMonitor.listen([](const PHLWORKSPACE&, const PHLMONITOR&) {
                 if (g)
-                    guarded("reassert", [] { live::reassert(); });
+                    guarded("reassert", [] { live::reassert("workspace.moveToMonitor"); });
             }));
             L.emplace_back(ev.window.moveToWorkspace.listen([](const PHLWINDOW&, const PHLWORKSPACE&) {
                 if (g)
-                    guarded("reassert", [] { live::reassert(); });
+                    guarded("reassert", [] { live::reassert("window.moveToWorkspace"); });
             }));
             L.emplace_back(ev.config.reloaded.listen([] {
                 if (g)
@@ -131,7 +132,7 @@ OMASPACES_NS {
             if (!g)
                 return;
             tlog("unload", "state={} announced={} closed_pending={}", stateName(g->state), g->announced ? 1 : 0, g->closedPending ? 1 : 0);
-            input::exit(); // 1. key handler and pointer grab
+            input::exit(); // 1. key handler, pointer grab, key repeat timer
             try {          // 2. listeners: no more calls into this .so
                 g->listeners.clear();
                 for (auto& [id, f] : g->frames)
@@ -147,6 +148,7 @@ OMASPACES_NS {
             try {             // 5. tracked doLaters
                 g->closedLater.reset();
                 g->input.releaseLater.reset();
+                g->live.reassertLater.reset();
             } catch (...) {}
             try { // 6. hand the desktop back, unless Hyprland is shutting down
                 const bool shuttingDown = g_pCompositor && g_pCompositor->m_isShuttingDown;

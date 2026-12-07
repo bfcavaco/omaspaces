@@ -163,6 +163,19 @@ OMASPACES_NS {
         const float decor = std::clamp(g->decor.value(t), 0.F, 1.F), others = std::clamp(g->others.value(t), 0.F, 1.F);
         const float grey  = std::clamp(f.grey.value(t), 0.F, 1.F);
         const auto  bigIt = g->big.find(mon->m_id);
+        // §6.3: the selection is found again by its workspace id, otherwise (its workspace went
+        // away) by its last index, clamped; the selection then names that tile.
+        if (g->sel.monitor == mon->m_id && g->state != EState::CLOSED) {
+            int found = -1;
+            for (int i = 0; i < b.n && found < 0; ++i)
+                if (b.tiles[i].id == g->sel.workspace)
+                    found = i;
+            if (found < 0) {
+                found            = std::clamp(g->sel.lastIndex, 0, b.n - 1);
+                g->sel.workspace = b.tiles[found].id;
+            }
+            g->sel.lastIndex = found;
+        }
         const bool  selHere  = g->sel.shown && g->sel.monitor == mon->m_id;
         const bool  prevHere = g->selPrev.monitor == mon->m_id;
         const bool  switched = g->switched.contains(mon->m_id);
@@ -268,10 +281,17 @@ OMASPACES_NS {
     bool onAnyBoard(const PHLWORKSPACE& ws) {
         if (!g || !ws)
             return false;
+        const auto num = ws->numberedID();
+        const auto mon = ws->m_monitor.lock();
         for (const auto& [id, f] : g->frames)
-            for (int i = 0; i < f.board.n; ++i)
-                if (f.board.tiles[i].ws.get() == ws.get())
+            for (int i = 0; i < f.board.n; ++i) {
+                const auto& t = f.board.tiles[i];
+                if (t.ws.get() == ws.get())
                     return true;
+                // a placeholder in the last frame that exists now (created by a move or a switch)
+                if (!t.ws && num && *num == t.id && mon && mon->m_id == id)
+                    return true;
+            }
         return false;
     }
 }
