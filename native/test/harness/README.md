@@ -203,6 +203,13 @@ Follow the nested log live: `hctl.sh rollinglog -f`.
 14. stop.sh only knows processes it can identify. A client that daemonizes or
     rewrites its argv is still caught by the environ sweep, as long as it kept
     `HYPRLAND_INSTANCE_SIGNATURE`.
+15. **The nested seat has no keyboard until the first injected key.** Before
+    that, the focused foot draws a hollow text cursor ("setKeyboardFocus without a
+    valid keyboard capability" in the log); after any `input.sh key` it is solid,
+    and stays solid. Measured: open/close through `hctl.sh` left it hollow, a bare
+    `input.sh key -M shift -m shift` made it solid. A reference screenshot taken
+    before the first key therefore differs from every later one by the cursor
+    (56 px in a 6x16 box). Send one harmless key before taking references.
 
 ## Testing the native plugin
 
