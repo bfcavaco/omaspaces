@@ -26,7 +26,8 @@ Press <kbd>Alt</kbd>+<kbd>↑</kbd> and every monitor shows live previews of its
   own wallpaper (`{ "workspaces": { "<id>": { "path": "…" } } }`), its tile shows it, and the wallpaper
   moves with the workspace when you reorder or remove.
 - **Desktop widgets**: with [Omasense](https://github.com/bfcavaco/Omasense) 1.2.12 or later, the tiles
-  also show its cards.
+  also show its cards. From 1.2.14 Omasense hands the picture over in memory, so opening never holds up
+  the shell while it saves one.
 - Follows the Omarchy theme and language (English and Portuguese).
 
 ## Install

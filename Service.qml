@@ -102,10 +102,12 @@ Item {
   property bool tileAnim: true
   readonly property int prepareMs: 150
   readonly property int revealMs: 300
-  // Omasense's snapshot, asked for on opening, holds up the whole shell for
-  // ~150 ms while it saves its pictures (PNGs encoded on the GUI thread, which
-  // every plugin shares). Landing in the zoom it froze it for several frames,
-  // so the zoom waits for it (at most widgetsWaitMs), and for the new picture.
+  // The zoom waits for Omasense's snapshot, asked for on opening (at most
+  // widgetsWaitMs), and for the new picture, so the full-screen tile shows the
+  // cards as they are. Kept in memory it is there in a frame or two; an older
+  // Omasense's PNG snapshot holds up the whole shell for ~150 ms (the encoding
+  // runs on the thread every plugin shares), which froze the zoom when it
+  // landed in it.
   readonly property int widgetsWaitMs: 400
   property bool waitingWidgets: false
   property int loadingWidgets: 0
@@ -204,8 +206,10 @@ Item {
   // The desktop widgets (Omasense) are on every desktop, so every tile shows
   // them, under the windows. A plugin cannot capture another's layer, so on
   // each opening Omasense is asked for a picture of its cards; it writes
-  // snapshot.json once the pictures are saved, and until then the last ones
-  // stand in. Without Omasense (or an older one) nothing is drawn.
+  // snapshot.json once they are ready, and until then the last ones stand in.
+  // It keeps them in memory, under image URLs an Image here loads at once
+  // (an older Omasense saves PNG files instead). Without Omasense nothing is
+  // drawn.
   readonly property string widgetsSnapshotFile: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omasense/snapshot.json"
   // { "<screen>": { url, x, y, w, h } }
   property var widgetShots: ({})
@@ -335,8 +339,13 @@ Item {
         var panels = data.shown ? (data.panels || {}) : {}
         for (var name in panels) {
           var p = panels[name]
-          if (!p || !p.file || !(p.w > 0) || !(p.h > 0)) continue
-          shots[name] = { url: "file://" + p.file + "?" + data.stamp, x: p.x, y: p.y, w: p.w, h: p.h }
+          if (!p || !(p.w > 0) || !(p.h > 0)) continue
+          // A picture in memory lives only as long as the Omasense that made
+          // it: one from before this plugin loaded may be gone (or, after a
+          // shell restart, another picture by the same name).
+          var url = p.url && stamp >= root.loadedAt ? String(p.url)
+            : p.file ? "file://" + p.file + "?" + data.stamp : ""
+          if (url !== "") shots[name] = { url: url, x: p.x, y: p.y, w: p.w, h: p.h }
         }
       } catch (e) {}
       root.widgetShots = shots
@@ -345,12 +354,24 @@ Item {
     onLoadFailed: root.widgetShots = ({})
   }
 
+  // Pictures kept in memory: no wait and nothing saved. An older Omasense
+  // has only the PNG snapshot, which holds up the whole shell for a moment.
+  property bool widgetsInMemory: true
+  readonly property real loadedAt: Date.now()
   Process {
     id: widgetsSnapshot
-    command: ["omarchy-shell", "bfcavaco.omasense", "snapshot"]
+    command: ["omarchy-shell", "bfcavaco.omasense", root.widgetsInMemory ? "snapshotInMemory" : "snapshot"]
     onStarted: { widgetsPoll.asked = root.widgetsStamp; widgetsPoll.tries = 0; widgetsPoll.restart() }
-    // No Omasense: nothing to wait for.
-    onExited: (code) => { if (code !== 0) root.waitingWidgets = false }
+    onExited: (code) => {
+      if (code === 0) return
+      if (root.widgetsInMemory) {
+        root.widgetsInMemory = false
+        running = true
+        return
+      }
+      // No Omasense: nothing to wait for.
+      root.waitingWidgets = false
+    }
   }
   Timer {
     id: widgetsPoll
