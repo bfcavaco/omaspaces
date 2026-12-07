@@ -5,6 +5,8 @@ Press <kbd>Alt</kbd>+<kbd>↑</kbd> and every monitor shows live previews of its
 
 ![Omaspaces on a 2560×1440 monitor](docs/screenshot.png)
 
+![Opening and leaving: the workspace shrinks into its tile, and the chosen one grows back](docs/zoom.gif)
+
 ## What it does
 
 - **One row of tiles per monitor**, the same list the bar shows: slots 1–5 of that monitor's block,
