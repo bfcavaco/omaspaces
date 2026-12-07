@@ -240,10 +240,12 @@ def summarise(r, win, times, args):
         best_s, best_c = max(best_s, run_s), max(best_c, run_c)
     s["longest_static_run"] = best_s
     s["longest_changed_run"] = best_c
-    # Longest time without a change, edges of the window included.
+    # Longest time without a change, edges of the window (clipped to the recording) included.
     if win:
-        lo = args.t_from if args.t_from is not None else (times[0] if times else win[0]["t"])
-        hi = args.t_to if args.t_to is not None else (times[-1] if times else win[-1]["t"])
+        first_t = times[0] if times else win[0]["t"]
+        last_t = times[-1] if times else win[-1]["t"]
+        lo = first_t if args.t_from is None else min(max(args.t_from, first_t), last_t)
+        hi = last_t if args.t_to is None else max(min(args.t_to, last_t), lo)
         marks = [lo] + [p["t"] for p in ch] + [hi]
         s["longest_unchanged_ms"] = max(b - a for a, b in zip(marks, marks[1:])) * 1e3
     else:
@@ -409,6 +411,10 @@ def selftest():
         rep, rc = go(["--from", "0.65", "--to", "0.75", "--expect", "A:static", "--expect", "B:static"])
         if rc != 0:
             fails.append(f"window 0.65..0.75 should be static for A and B, exited {rc}")
+        # A window reaching past the end is clipped to the recording.
+        rep, rc = go(["--from", "-5", "--to", "99", "--expect", "line:live:100"])
+        if rc != 0 or abs(rep["regions"]["quiet"]["longest_unchanged_ms"] - 1100) > 1e-3:
+            fails.append(f"window -5..99: exit {rc}, quiet {rep['regions']['quiet']['longest_unchanged_ms']}")
 
         # Against the last frame: B and C differ before they appear/after C goes away.
         rep, _ = go(["--against", "last"])
