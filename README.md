@@ -19,7 +19,9 @@ o.bind("ALT + UP", "Workspace overview", function()
 end, { dont_inhibit = true })
 ```
 
-Optional blur behind it (`looknfeel.lua`): a layer rule for namespace `^bfcavaco-omaspaces$`.
+Optional blur behind it (`looknfeel.lua`): a layer rule for namespace `^bfcavaco-omaspaces$`
+with `ignore_alpha = 0.5`: the overview maps almost transparent while it prepares the
+opening zoom, and the blur must not show until its scrim is drawn.
 
 IPC: `omarchy-shell bfcavaco.omaspaces toggle|open|close|left|right|up|down|commit|shift|removeSelected|dump`.
 

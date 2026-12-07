@@ -86,6 +86,20 @@ Item {
   // mapped (stays true while the fade out runs).
   property bool open: false
   property bool mapped: false
+  // Opening: first the surfaces map fully transparent (so Hyprland blurs
+  // nothing yet: ignore_alpha in the layer rule) while each monitor's active
+  // workspace gets its window pictures (preparing, at most prepareMs); then
+  // that tile, drawn at full screen size so it matches the real desktop,
+  // shrinks into its place while the rest comes in (revealing, revealMs).
+  property bool preparing: false
+  property bool revealing: false
+  property bool revealGo: false
+  property int waitingCaptures: 0
+  readonly property int prepareMs: 150
+  readonly property int revealMs: 300
+  onWaitingCapturesChanged: if (preparing && waitingCaptures <= 0) Qt.callLater(startReveal)
+  // What the scrim and the grid follow.
+  readonly property bool visibleUp: (open && !preparing) || entering
   // While leaving: which workspace each monitor ends up on, whose tile grows.
   property bool entering: false
   property var targets: ({})
@@ -377,8 +391,31 @@ Item {
       for (var w = 0; w < boards[name].length; w++)
         boards[name][w].windows.sort(function(a, b) { return a.z - b.z })
 
+    // A workspace that did not change keeps its object, and a board that did
+    // not change its list: the tiles and their window pictures stay as they
+    // are instead of being made again (each new picture starts empty).
+    var old = root.boards || {}
+    for (var bn in boards) {
+      var prev = old[bn]
+      if (!prev) continue
+      var same = prev.length === boards[bn].length
+      for (var q = 0; q < boards[bn].length; q++) {
+        if (q < prev.length && boardKey(prev[q]) === boardKey(boards[bn][q])) boards[bn][q] = prev[q]
+        else same = false
+      }
+      if (same) boards[bn] = prev
+    }
     root.boards = boards
     root.monitorOrder = order
+  }
+
+  function boardKey(ws) {
+    var parts = [ws.id, ws.label, ws.active]
+    for (var i = 0; i < ws.windows.length; i++) {
+      var w = ws.windows[i]
+      parts.push([w.address, w.x, w.y, w.w, w.h, w.z].join(","))
+    }
+    return parts.join("|")
   }
 
   // ---------------------------------------------------------------- layout
@@ -412,6 +449,11 @@ Item {
     Hyprland.refreshWorkspaces()
     wallpaperProbe.running = true
     widgetsSnapshot.running = true
+    root.waitingCaptures = 0
+    root.revealGo = false
+    root.revealing = false
+    root.preparing = Style.duration(root.revealMs) > 0
+    root.boards = ({})
     build()
     var list = root.boards[root.focusedMonitorName] || []
     root.selMonitor = root.focusedMonitorName
@@ -429,6 +471,52 @@ Item {
     root.open = true
     // refreshToplevels() answers asynchronously: rebuild once it has.
     rebuildTimer.restart()
+    if (root.preparing) {
+      prepareTimer.restart()
+      if (root.waitingCaptures <= 0) Qt.callLater(startReveal)
+    }
+  }
+
+  function startReveal() {
+    if (!root.preparing || !root.open) return
+    prepareTimer.stop()
+    root.preparing = false
+    root.revealing = true
+    // One frame at full screen first, then shrink.
+    revealGoTimer.restart()
+  }
+
+  Timer {
+    id: revealGoTimer
+    interval: 34
+    onTriggered: {
+      if (!root.revealing) return
+      root.revealGo = true
+      revealEndTimer.interval = Style.duration(root.revealMs) + 20
+      revealEndTimer.restart()
+    }
+  }
+
+  function endReveal() {
+    revealEndTimer.stop()
+    revealGoTimer.stop()
+    prepareTimer.stop()
+    root.preparing = false
+    root.revealing = false
+    root.revealGo = false
+  }
+
+  // Pictures that never come (a window that does not draw) do not hold the
+  // opening up for long.
+  Timer {
+    id: prepareTimer
+    interval: root.prepareMs
+    onTriggered: root.startReveal()
+  }
+
+  Timer {
+    id: revealEndTimer
+    onTriggered: root.endReveal()
   }
 
   function rebuild() {
@@ -474,6 +562,7 @@ Item {
   // to fill the screen while the rest fades; the switch happens underneath.
   function hide(chosenId) {
     if (!root.open) return
+    endReveal()
     var targets = {}
     for (var name in root.boards) {
       var list = root.boards[name]
@@ -920,6 +1009,7 @@ Item {
       if (root.open) return
       root.mapped = false
       root.entering = false
+      root.endReveal()
       root.targets = ({})
       root.boards = ({})
       var id = root.pendingWorkspace
@@ -1005,8 +1095,11 @@ Item {
       Rectangle {
         anchors.fill: parent
         color: Util.alpha(Commons.Color.background, 0.72)
-        opacity: root.open || root.entering ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: Style.duration(root.open ? root.enterMs : root.exitMs); easing.type: Easing.OutCubic } }
+        // Opening it is there at once: the tile at full screen covers it and
+        // uncovers it as it shrinks (and the blur's ignore_alpha needs it
+        // opaque enough from the first frame, or the blur would pop in).
+        opacity: root.visibleUp ? 1 : 0
+        Behavior on opacity { enabled: !root.open; NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.OutCubic } }
       }
 
       // Swallow clicks on the background; the overview stays up.
@@ -1096,11 +1189,17 @@ Item {
         rowSpacing: win.grid.gap
         layoutDirection: Commons.I18n.rightToLeft ? Qt.RightToLeft : Qt.LeftToRight
 
-        opacity: root.open || root.entering ? 1 : 0
+        // Opening, the grid is there at once (the growing tile must be whole
+        // from the first frame); the tiles come in one by one (see below).
+        // While preparing everything is drawn, just not seen (and below the
+        // blur's ignore_alpha): the first visible frame then has its layers,
+        // shadows and pictures ready instead of building them all at once.
+        opacity: root.preparing ? 0.003 : (root.visibleUp ? 1 : 0)
         scale: root.open || root.entering ? 1 : 0.96
-        Behavior on opacity { NumberAnimation { duration: Style.duration(root.open ? root.enterMs : root.exitMs); easing.type: Easing.OutCubic } }
+        Behavior on opacity { enabled: !root.open; NumberAnimation { duration: Style.duration(root.open ? root.enterMs : root.exitMs); easing.type: Easing.OutCubic } }
         Behavior on scale {
-          NumberAnimation { duration: Style.duration(root.open ? root.enterMs : root.exitMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+          enabled: !root.open
+          NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
         }
 
         Repeater {
@@ -1123,14 +1222,27 @@ Item {
             // back (OutBack) gives the spring; measured, it reaches the zoom in
             // ~50 ms and settles at 130 ms. A SpringAnimation kept wobbling for
             // ~450 ms, which read as a slow system. Off when animations are off.
-            readonly property bool zoomed: highlighted && !root.entering
+            readonly property bool zoomed: highlighted && !root.entering && !isOrigin
             // Leaving: this monitor's target grows to fill the screen (enterP
             // 0 -> 1), everything else on it fades out.
             readonly property bool isTarget: root.entering && !!ws && root.targets[win.screenName] === ws.id
-            property real enterP: isTarget ? 1 : 0
+            // Opening: the workspace this monitor shows starts at full screen
+            // (enterP 1) and shrinks into its place, the others come in.
+            readonly property bool isOrigin: (root.preparing || root.revealing) && isActive
+            // Drawn at full size, for a sharp picture.
+            readonly property bool big: isTarget || isOrigin
+            property real enterP: isTarget || (isOrigin && !root.revealGo) ? 1 : 0
             Behavior on enterP {
-              NumberAnimation { duration: Style.duration(root.enterTileMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+              // Opening: a gentler start than the way out, so the first frames
+              // show it leaving the full screen instead of jumping from it.
+              NumberAnimation {
+                duration: Style.duration(tile.isTarget ? root.enterTileMs : root.revealMs)
+                easing.type: Easing.Bezier
+                easing.bezierCurve: tile.isTarget ? Style.easeOut : [0.3, 0.0, 0.15, 1.0, 1, 1]
+              }
             }
+            // Opening, the others are already in place behind it: the shrinking
+            // tile uncovers them.
             opacity: root.entering && !isTarget ? 0 : 1
             Behavior on opacity { NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.OutCubic } }
             // Moving: the dragged tile follows the pointer, above the others,
@@ -1158,7 +1270,7 @@ Item {
               Behavior on x { enabled: tile.glide && !root.snapping; NumberAnimation { duration: Style.duration(root.shiftMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
               Behavior on y { enabled: tile.glide && !root.snapping; NumberAnimation { duration: Style.duration(root.shiftMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
             }
-            z: isTarget ? 10 : (moving ? 20 : (zoomed ? 1 : 0))
+            z: big ? 10 : (moving ? 20 : (zoomed ? 1 : 0))
             transformOrigin: Item.Center
             scale: dragging ? 0.92 : (zoomed ? 1.09 : 1)
             Behavior on scale {
@@ -1176,8 +1288,8 @@ Item {
               height: picture.height
               radius: root.tileRadius
               color: "black"
-              opacity: root.entering ? 0 : 1
-              Behavior on opacity { NumberAnimation { duration: Style.duration(root.exitMs); easing.type: Easing.OutCubic } }
+              opacity: root.entering || tile.isOrigin ? 0 : 1
+              Behavior on opacity { NumberAnimation { duration: Style.duration(root.open ? 160 : root.exitMs); easing.type: Easing.OutCubic } }
               layer.enabled: true
               layer.effect: MultiEffect {
                 shadowEnabled: true
@@ -1215,7 +1327,7 @@ Item {
               // The layer cuts the corners round (clip alone cuts square);
               // while growing it would render at tile size and blur, so draw
               // directly then.
-              layer.enabled: !tile.isTarget
+              layer.enabled: !tile.big
               layer.smooth: true
               layer.effect: MultiEffect {
                 maskEnabled: true
@@ -1245,7 +1357,7 @@ Item {
                 smooth: true
                 mipmap: true
                 // Decoding the wallpaper takes a moment: fade it in when ready.
-                opacity: status === Image.Ready ? (tile.isTarget ? 1 : 0.9) : 0
+                opacity: status === Image.Ready ? (tile.big ? 1 : 0.9) : 0
                 Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
               }
 
@@ -1258,6 +1370,8 @@ Item {
                 width: shot ? shot.w * win.thumbScale : 0
                 height: shot ? shot.h * win.thumbScaleY : 0
                 source: shot ? shot.url : ""
+                // A newer picture replaces it without a gap.
+                retainWhileLoading: true
                 asynchronous: true
                 smooth: true
                 mipmap: true
@@ -1287,7 +1401,7 @@ Item {
               // Growing: the full-size wallpaper over the thumbnail one.
               ShaderEffectSource {
                 anchors.fill: parent
-                visible: tile.isTarget && fullWallpaper.status === Image.Ready
+                visible: tile.big && fullWallpaper.status === Image.Ready
                 sourceItem: visible ? fullWallpaper : null
                 live: false
                 smooth: true
@@ -1306,7 +1420,12 @@ Item {
                   // aliases (see bfcavaco.alttab).
                   // The tile that grows to fill the screen draws its windows at
                   // their own size instead, so they end up pixel-sharp.
-                  readonly property real renderW: tile.isTarget ? w.w : Math.min(1600, w.w)
+                  readonly property real renderW: tile.big ? w.w : Math.min(1600, w.w)
+                  // Opening waits for the pictures of the full-size tile.
+                  readonly property bool waiting: root.preparing && tile.isOrigin && !!waylandToplevel && !shot.hasContent
+                  onWaitingChanged: root.waitingCaptures += waiting ? 1 : -1
+                  Component.onCompleted: if (waiting) root.waitingCaptures++
+                  Component.onDestruction: if (waiting) root.waitingCaptures--
                   readonly property real renderH: renderW * w.h / w.w
 
                   x: w.x * win.thumbScale
@@ -1345,7 +1464,7 @@ Item {
                     width: thumb.renderW
                     height: thumb.renderH
                     transform: Scale { xScale: thumb.width / thumb.renderW; yScale: thumb.height / thumb.renderH }
-                    layer.enabled: shot.hasContent && !tile.isTarget
+                    layer.enabled: shot.hasContent && !tile.big
                     layer.mipmap: true
                     layer.smooth: true
 
@@ -1365,7 +1484,9 @@ Item {
 
             // Each monitor's active workspace: a green frame around its picture.
             Rectangle {
-              visible: tile.isActive && !root.entering
+              visible: tile.isActive && opacity > 0
+              opacity: !root.entering && !tile.isOrigin ? 1 : 0
+              Behavior on opacity { enabled: root.open; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
               x: picture.x - width / 2 + picture.width / 2
               y: picture.y - height / 2 + picture.height / 2
               width: picture.width + border.width * 2
