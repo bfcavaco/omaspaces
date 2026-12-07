@@ -4,12 +4,18 @@
 #   native/build.sh                      -> ~/.local/lib/hyprland/omaspaces-native-<id>.so
 #   OMASPACES_BUILD_DIR=/some/dir build.sh  -> /some/dir/omaspaces-native-<id>.so
 #   OMASPACES_JOBS=N                     parallel compiler jobs (default: min(4, nproc))
+#   OMASPACES_BUILD_SALT=text            (tests) also hashed into <id>: the same sources under
+#                                        another id; 1-64 of A-Z a-z 0-9 . _ -. Unset or empty:
+#                                        the id of the sources alone.
 #
 # <id> is the first 12 hex digits of a sha256 over the sources (names and contents), the
 # flags, the Hyprland headers' version.h, the GNU build-id of /usr/bin/Hyprland and the
 # installed versions of Hyprland and its libraries, so every change (also a same-version
-# rebuild of Hyprland) gives a new file name. Hyprland dlopens a path only once per
-# process, and -z nodelete keeps an unloaded build mapped, so a reload must use a new name.
+# rebuild of Hyprland) gives a new file name. -z nodelete keeps an unloaded build mapped,
+# and dlopen hands back an object that is still mapped under the same path without reading
+# the file again: a changed build at an old path would run the old code. The same unchanged
+# build can be loaded again from its path after an unload (PLUGIN_INIT builds a fresh state;
+# T9 checks it).
 #
 # Objects go to $HOME/.cache/omaspaces-native/obj (never into the repository); a source
 # file is recompiled only when it, a header of ours, the flags or Hyprland change.
@@ -35,6 +41,8 @@ for t in g++ pkg-config readelf nm sha256sum pacman install; do
   command -v "$t" > /dev/null || die "$t not found"
 done
 [[ -r $VERSION_H ]] || die "$VERSION_H missing (install the hyprland headers)"
+SALT="${OMASPACES_BUILD_SALT:-}"
+[[ -z $SALT || $SALT =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "bad OMASPACES_BUILD_SALT '$SALT' (1-64 of A-Z a-z 0-9 . _ -)"
 
 # Hyprland's headers are system headers for us: their warnings are not ours.
 INCLUDES=$(pkg-config --cflags $PKGS | tr ' ' '\n' | sed -n 's/^-I/-isystem /p' | tr '\n' ' ')
@@ -48,7 +56,9 @@ ENV_HASH=$({ cat "$VERSION_H"; bid "$HYPRLAND_BIN"
              pacman -Q hyprland hyprutils aquamarine hyprlang hyprgraphics hyprcursor
              echo "$CXXFLAGS $INCLUDES $DEFINES"; echo "$LDFLAGS"; } | sha256sum | cut -c1-64)
 HDR_HASH=$(cd "$SRC/src" && for f in "${SOURCES[@]}"; do [[ $f == *.hpp ]] && { echo "== $f"; cat "$f"; }; done | sha256sum | cut -c1-64)
-id=$({ echo "$ENV_HASH"; cd "$SRC/src" && for f in "${SOURCES[@]}"; do echo "== $f"; cat "$f"; done; } | sha256sum | cut -c1-12)
+# Without a salt the hashed text is exactly that of the builds before the knob existed.
+id=$({ echo "$ENV_HASH"; if [[ -n $SALT ]]; then echo "== salt $SALT"; fi
+       cd "$SRC/src" && for f in "${SOURCES[@]}"; do echo "== $f"; cat "$f"; done; } | sha256sum | cut -c1-12)
 out="$LIB/omaspaces-native-$id.so"
 
 if [[ -f $out ]]; then

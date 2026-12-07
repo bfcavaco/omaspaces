@@ -71,14 +71,14 @@ refuses to run while this instance is alive.
 
 | file | usage |
 |---|---|
-| `start.sh [N]` | N = 1..3 headless outputs `NESTED-n` (2560x1440@59.951, x = 0/2560/5120, workspaces 11.., 21.., 31..). `HARNESS_EXTRA=/path/extra.lua` becomes `conf/extra.lua`. Records `state/live.sigs` (instances that existed before, never touched). ~0.5 s. |
+| `start.sh [N]` | N = 1..3 headless outputs `NESTED-n` (2560x1440@59.951, x = 0/2560/5120, workspaces 11.., 21.., 31..). `HARNESS_EXTRA=/path/extra.lua` becomes `conf/extra.lua`. Records `state/live.sigs` (instances that existed before, never touched). Ends by starting a keyboard keeper, client `keeper-kbd` (`../tools/vkbd --idle`, built with `../tools/build.sh`; pitfall 15); `HARNESS_NO_KEEPER=1` skips it (`smoke.sh` and `t9_load.sh` start their own), and a keeper that fails to start is only noted. ~0.5 s. |
 | `stop.sh` | clients -> any own process whose environ has `HYPRLAND_INSTANCE_SIGNATURE=<nested sig>` (catches `exec_cmd` children) -> `hl.dsp.exit()` (then SIGTERM/SIGKILL, only after the pid's cmdline is verified) -> removes only this instance's runtime dir in `/run/user` (not live, process gone), and `wayland-N(.lock)` only if nobody holds the lock -> proxy, sway. Ends with `stub-calls.log`, read-only `hyprctl instances`, leftover processes and crash reports. Idempotent; also cleans up after a crashed nested Hyprland. |
 | `hctl.sh ARGS...` | hyprctl for this instance's nested Hyprland only: `-i <full sig>` + `HYPRLAND_INSTANCE_SIGNATURE=<sig>`, and every call re-checks: signature format, not in `state/live.sigs`, not this shell's own instance, lock pid == recorded pid, `/proc/<pid>/cmdline` contains this instance's `conf/hyprland.lua`. |
 | `run-client.sh NAME CMD...` | background client in the nested instance, log `logs/client-NAME.log`, pid `state/clients/NAME.pid`. `run-client.sh -f CMD...` runs a one-shot tool in the foreground (wtype, grim, wl-paste, vptr). |
 | `shot.sh [OUTPUT\|all] [FILE] [grim args]` | grim on the nested socket; prints the path. |
 | `rec.sh OUTPUT SECONDS [FILE] [wf-recorder args]` | wf-recorder (libx264 ultrafast crf 12, yuv420p), stopped with SIGINT, then `tools/framestats.py`. Add `-D` to capture every refresh even without damage, `-r 60` for constant frame rate, `-g "x,y WxH"` to crop. |
 | `input.sh key WTYPE...` / `type TEXT` / `move X Y` / `click [left\|right\|middle] [X Y]` / `ptr VPTR...` | virtual keyboard (wtype) and virtual pointer (`vptr`) on the nested socket. `move`/`click X Y` map layout coordinates onto the bounding box of the enabled monitors. |
-| `load-plugin.sh [--no-bind] [--opt name=value]... PLUGIN.so` | loads an Omaspaces native build into this instance (`hctl.sh plugin load`), checks it is listed, records `state/plugin.path`, sets plugin options (`--opt debug_timing=1` = `hl.config({ plugin = { omaspaces = { debug_timing = 1 } } })`), and makes `ALT + Up` also call `hl.plugin.omaspaces.toggle()` (`HARNESS_ALT_UP = "omaspaces"`, also appended to `conf/extra.lua` for reloads). Refuses if a build is already loaded. A build path can be loaded once per nested Hyprland: to reload the same build, copy it to a new name. |
+| `load-plugin.sh [--no-bind] [--opt name=value]... PLUGIN.so` | loads an Omaspaces native build into this instance (`hctl.sh plugin load`), checks it is listed, records `state/plugin.path`, sets plugin options (`--opt debug_timing=1` = `hl.config({ plugin = { omaspaces = { debug_timing = 1 } } })`), and makes `ALT + Up` also call `hl.plugin.omaspaces.toggle()` (`HARNESS_ALT_UP = "omaspaces"`, also appended to `conf/extra.lua` for reloads). Refuses if a build is already loaded. The same unchanged build loads again from its path after an unload (fresh state). A changed build needs a new path, which `build.sh` gives every new id: `dlopen` hands back an object still mapped under the same path (`-z nodelete`) without reading the file again. |
 | `unload-plugin.sh [PLUGIN.so]` | unloads the recorded (or given) build and checks it is gone. |
 | `scene-m1.sh` | starts this instance with 3 outputs and the M1 test scene (`scenes/m1.lua`): translucent, floating (titlebars) and fullscreen windows, a popup and a subsurface, mpv, wallpaper, live background and bottom layers, generated wallpapers and theme in the instance's XDG folders. Prints the windows; ~4 s. |
 | `tools/sceneclient` | the scenes' client: `wallpaper OUTPUT FILE.bgra W H` (layer 0 image) or `popsub` (toplevel + subsurface + popup, 6 px white frames for measuring). Built on first use into `$HOME/.cache/omaspaces-native/tools/`. |
@@ -209,7 +209,14 @@ Follow the nested log live: `hctl.sh rollinglog -f`.
     and stays solid. Measured: open/close through `hctl.sh` left it hollow, a bare
     `input.sh key -M shift -m shift` made it solid. A reference screenshot taken
     before the first key therefore differs from every later one by the cursor
-    (56 px in a 6x16 box). Send one harmless key before taking references.
+    (56 px in a 6x16 box). The seat also drops the capability again when the last
+    virtual keyboard goes, so a client can miss the first key of every new vkbd.
+    Handled: `start.sh` now starts a keyboard keeper (`vkbd --idle`, client
+    `keeper-kbd`) that keeps the capability on like a real keyboard. Without it
+    (`HARNESS_NO_KEEPER=1`), start one yourself or send one harmless key before
+    taking references. `start.sh` starts no pointer keeper: a test that needs the
+    pointer capability before its first pointer event keeps a
+    `tools/vptr ... sleep N` running itself (see `../tools/README.md`).
 
 ## Testing the native plugin
 

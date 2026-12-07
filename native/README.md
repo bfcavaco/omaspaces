@@ -8,10 +8,12 @@ playing, hidden workspaces included, while the overview is open), there are no
 screenshots to wait for, and the zoom is a pure function of time anchored to the
 key press, so a quick double Alt+Up leaves nothing behind.
 
-Status: **M1 behaviour (stage 2)**, tested in the nested harness. Stage 1: live
-mosaic on every monitor, time-anchored zoom with reversals, scrim with blur,
-wallpaper textures, live layers, shadows, the active frame, culling, the
-drawn-or-cancel watchdog. Stage 2:
+Status: **M1, integrated (stage 3)**, tested only in the nested harness, never in the
+live session yet. What works, the numbers measured, what is missing for M1 and the
+T1-T9 acceptance tests, and the answers to the design's open questions O1-O26 are in
+[`docs/status.md`](docs/status.md). Stage 1: live mosaic on every monitor,
+time-anchored zoom with reversals, scrim with blur, wallpaper textures, live layers,
+shadows, the active frame, culling, the drawn-or-cancel watchdog. Stage 2:
 
 - liveness (`src/live.cpp`): the hidden workspaces of every board are woken at the
   toggle and get frame callbacks once per refresh at their monitor's RENDER_POST
@@ -28,7 +30,10 @@ drawn-or-cancel watchdog. Stage 2:
   to a workspace that does not exist yet), the M1 cover;
 - safety: the lock cancels at once (keys go to the lock screen), a mapped QML
   overlay (`bfcavaco-omaspaces` layer) cancels and declines, outputs added and
-  removed in every state, config reload, unload and `exit` while open.
+  removed in every state, config reload, unload and `exit` while open;
+- scripts: `load.sh` (login-time load with a crash-loop guard, kill switch,
+  staleness gates and a smoke test per new build), `unload.sh` (rollback),
+  `test/smoke.sh` and `test/t9_load.sh`.
 
 Nothing here touches the live session. Build and test only in the nested harness
 (`test/harness`); the live session gets a build only through `load.sh`,
@@ -40,6 +45,9 @@ after the user's OK.
 |---|---|
 | `build.sh` | builds `~/.local/lib/hyprland/omaspaces-native-<id>.so` (objects in `~/.cache/omaspaces-native/obj`), runs `symgate.sh`, prints the path |
 | `symgate.sh` | fails a build that holds private copies of Hyprland's globals, does not export the three entry points, or exports a symbol of ours |
+| `load.sh` | loads the build into the running Hyprland at login, after the crash-loop guard, the kill switch, the staleness gates and the smoke test (see Recovery and its header) |
+| `unload.sh` | unloads the loaded build at once (rollback); Alt+Up then falls back to QML |
+| `docs/status.md` | what works, the measured numbers, what is missing, O1-O26, how to run the tests |
 | `src/main.cpp` | entry points, API-hash and `dladdr` checks, listeners, the unload order |
 | `src/guard.*` | `guarded()` (no exception crosses into Hyprland or Lua), logging, the state folder, the timing log |
 | `src/state.*` | the single heap state `g`, the state machine (CLOSED, OPENING, OPEN, CLOSING, CANCELLED), the watchdog |
@@ -54,7 +62,9 @@ after the user's OK.
 | `src/input.*` | key handler, key repeat, pointer grab, hover and click |
 | `src/actions.*` | selection moves, commit, switch without slide |
 | `test/harness/` | nested headless Hyprland for tests (see its README) |
-| `test/tools/`, `test/pages/` | test clients and pages |
+| `test/tools/`, `test/pages/` | test clients and pages (see its README) |
+| `test/smoke.sh` | the per-build smoke test (design 11.4) in a fresh nested instance; `load.sh` runs it once per new id |
+| `test/t9_load.sh` | T9: `load.sh` and `unload.sh` in fake worlds and against a nested instance, 20 successive ids, `symgate.sh` |
 
 ## Build
 
@@ -62,13 +72,19 @@ after the user's OK.
 native/build.sh                                   # prints ~/.local/lib/hyprland/omaspaces-native-<id>.so
 OMASPACES_BUILD_DIR=/some/dir native/build.sh     # another output folder
 OMASPACES_JOBS=2 native/build.sh                  # fewer compiler jobs (default: min(4, nproc))
+OMASPACES_BUILD_SALT=t9-1 native/build.sh         # tests only: the same sources under another id
 ```
 
 `<id>` is a hash of the sources, the flags, Hyprland's headers, its build-id and
-the installed library versions: every change gives a new file name (Hyprland
-`dlopen`s a path once per process, and `-z nodelete` keeps an unloaded build
-mapped, so a reload needs a new name). Unchanged sources print the existing path.
-The two newest builds are kept. No visibility flags on purpose: our own symbols
+the installed library versions: every change gives a new file name. `-z nodelete`
+keeps an unloaded build mapped, and `dlopen` hands back an object that is still
+mapped under the same path without reading the file again, so a changed build at
+an old path would run the old code; the new name per id prevents that. The same
+unchanged build loads again from its path after an unload, with a fresh state (T9
+checks it). Unchanged sources print the existing path. `OMASPACES_BUILD_SALT`
+(1-64 of `A-Z a-z 0-9 . _ -`) is hashed into the id for tests that need many ids of
+one tree; unset, the id is that of the sources alone (`load.sh` always builds
+without it). The two newest builds are kept. No visibility flags on purpose: our own symbols
 are hidden by the namespace attribute (`OMASPACES_NS` in `src/common.hpp`), so the
 plugin binds to Hyprland's singletons and exports only `pluginAPIVersion`,
 `pluginInit` and `pluginExit`. The build is `-Wall -Wextra` clean; keep it so.
@@ -78,7 +94,8 @@ plugin binds to Hyprland's singletons and exports only `pluginAPIVersion`,
 ```sh
 H=native/test/harness
 export HARNESS_INSTANCE=dev                       # any name; data in ~/.cache/omaspaces-harness/dev/
-$H/start.sh 3                                     # nested Hyprland, outputs NESTED-1..3
+$H/start.sh 3                                     # nested Hyprland, outputs NESTED-1..3, and a
+                                                  # keyboard keeper (vkbd --idle; HARNESS_NO_KEEPER=1: none)
 $H/run-client.sh foot foot --app-id=harness-foot
 $H/run-client.sh mpv mpv --no-config --wayland-app-id=harness-mpv --no-audio \
     --loop-file=inf --hwdec=no 'av://lavfi:testsrc2=size=1280x720:rate=60'
@@ -94,6 +111,15 @@ $H/stop.sh                                        # always, also after a failure
 `$H/scene-m1.sh` instead of `start.sh` and the clients above sets up the full M1 test scene
 (3 outputs; translucent, floating, fullscreen windows, titlebars, a popup and a subsurface,
 mpv, wallpaper and live layers, generated wallpapers and theme).
+
+The scripted tests start and stop their own instances (one at a time):
+
+```sh
+native/test/smoke.sh "$(native/build.sh)"         # about 15 s; exit 0 = every check passed
+native/test/t9_load.sh                            # T9, a few minutes; instance "scripts"
+```
+
+`docs/status.md` lists every test, how to run the rest by hand, and the results.
 
 In the harness the plugin's state folder is `<instance>/xdg/state/omaspaces/`
 (`timing.log`, `clean-exit`). Wallpapers, theme and spacing come from the
@@ -138,11 +164,29 @@ suspended), `reassert`, `handback`, `monitor`, `switch`, `load`, `unload`. Cappe
 
 ## Recovery
 
+State folder: `~/.local/state/omaspaces/` (below, `ST`).
+
 - `touch ~/.local/state/omaspaces/native-disabled`, also from a TTY: `load.sh`
   then loads nothing at the next login, and Alt+Up stays with the QML overlay.
-- `unload.sh` unloads the loaded build at once.
-- The plugin writes `<id> <instance>` to `~/.local/state/omaspaces/clean-exit` when it is
-  unloaded and when Hyprland exits; `load.sh` uses it to detect a crash loop.
+  `load.sh` checks it again right before it loads, so it also stops a run in progress.
+- `unload.sh` unloads the loaded build at once (also from a TTY).
+- The plugin writes `<id> <instance>` to `ST/clean-exit` when it is unloaded and when
+  Hyprland exits. At the next login `load.sh` compares it with `ST/session` (written
+  around the load): a session that ended without that line had a crash or a hang with
+  our build in it. The newest Hyprland crash report then decides: if its Backtrace
+  names `omaspaces-native-`, has no backtrace, or there is no report at all, the id is
+  written to `ST/strikes` and never loaded again (a new build id gets a new chance); a
+  report whose backtrace names only another plugin strikes nothing. Clear a strike
+  with `sed -i '/^<id>$/d' ~/.local/state/omaspaces/strikes`.
+- This crash-loop guard runs before the kill switch (unlike design 5.3), so the
+  verdict is about the session that just ended even when the kill switch was on in
+  between. It only updates `strikes` and `session`; it never loads anything.
+- A new id runs `test/smoke.sh` once before its first load (a nested sway and
+  Hyprland, about 15 s): a pass records the id in `ST/smoke-ok`, a failure strikes it,
+  and a test that could not run refuses this time without a strike.
+- Every refusal sends a notification and leaves Alt+Up on QML. The log is `ST/load.log`
+  (rotated at 1 MB, one old copy). The `OMASPACES_*` variables that replace each external
+  effect in tests are listed in `load.sh`'s header.
 - Inside the plugin: an exception in any entry point cancels the overview; three mark it
   broken for the session (it then declines every toggle, so the bind falls back to QML).
   Two rendered frames without our draw stage, or rendered frames but none drawn 100 ms

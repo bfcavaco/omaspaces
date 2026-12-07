@@ -12,31 +12,44 @@ Prints, per output:
   * key -> first frame latency: for every Alt+Up that opened the overview, the
     time from the key's own timestamp to the presentation of the first frame
     with e <= 0.95 (--threshold), with p50/p95/max;
-  * the first presented frame after each key and its e against the curve;
+  * the first presented frame after each key and its e against the curve, at
+    its presentation time and at the time the plugin predicted (begin t=);
   * delta-e: for consecutive presented frames inside an animation, the change
-    of e against the curve's change between their presentation times;
+    of e against the curve's change between their presentation times, and
+    between their predicted times;
   * prediction error |predicted t - presented| when render lines carry t.
+In the nested headless harness "presented" comes at the commit, about one
+refresh before the predicted vblank (timer-paced frames): there only the
+"predicted" checks and relative latencies mean anything.
 
 Log format (tolerant): one event per line, "<CLOCK_MONOTONIC ns> <event>
 key=value ...". Unknown events, keys and malformed lines are counted and
 skipped; the design's other events (post_windows, wake, pump, preblur,
-culled, fault) are counted as "not analysed". Event names are matched
-without case and punctuation:
-  key stamp   key, key_stamp, keystamped, keypress   (time_ms=, ms=, key_ns=, kt=; state=)
-  toggle      toggle, anchor                         (anchor=/start= ns; dir=open|close)
+culled, fault, load, unload) are counted as "not analysed". Event names are
+matched without case and punctuation:
+  key stamp   key, key_stamp, keystamped, keypress   (time_ms=, ms=, key_ns=, kt=; at= the plugin's
+                                                      stamp, used when within 1.05 ms after time_ms;
+                                                      state=)
+  toggle      toggle, anchor                         (anchor=/start= ns; state= before the toggle,
+                                                      want=open|close|toggle, declined=<why>|-;
+                                                      or dir=open|close)
+  close       close, commit                          (a close at the last key stamped <= 5 ms before)
+  cancel      cancel, cancelled                      (an instant close)
   segment     segment, seg, retarget, anim, zoom     (from= to= start= dur_ms=|dur= curve=)
   transition  transition, state                      (from= to= state names, may carry a segment)
   render      render_begin, begin, frame             (mon= t=|predicted= e= serial=)
   presented   presented, present, presentation      (mon= t=|when=|ts= [e=] [serial=])
   render end  render_post, post                      (mon= [serial=])
-Monitor keys: mon, monitor, m, output. Times are ns; values that only make
-sense as ms or us near the line's own timestamp are converted. Any line may
-carry hz=, refresh_hz=, refresh_mhz= or period_ns= for its monitor.
-Curves: easeOutQuint (default, bezier 0.23,1,0.32,1), qml (0.3,0,0.15,1),
-outCubic, linear, or bezier:x1,y1,x2,y2. When the log has no segment lines,
-segments are inferred from toggles with the design's rules (open: 1 -> 0 in
-300 ms from the key's time; a toggle while opening/open reverses to 1 in
-220*(1-e0) ms; a toggle while closing reverses to 0 in 300*e0 ms).
+Monitor keys: mon, monitor, m, output. Times are ns; values in ms or us are
+converted by the unit that puts them closest to the line's own timestamp.
+Any line may carry hz=, refresh_hz=, refresh_mhz= or period_ns= for its
+monitor. Curves: easeOutQuint (default, bezier 0.23,1,0.32,1), qml
+(0.3,0,0.15,1), outCubic, linear, or bezier:x1,y1,x2,y2. When the log has no
+segment lines (the plugin writes none), segments are inferred from the toggles
+with the plugin's rules (open: 1 -> 0 in --open-ms from the anchor; a toggle
+while opening/open reverses to 1 in max(refresh, --close-ms*(1-e0)); a toggle
+while closing reverses to 0 in max(refresh, --open-ms*e0)); declined toggles
+and toggles that change nothing are skipped.
 
 Exit status: 0, or 1 when --max-p95-ms / --max-ms / --max-interval are
 violated (for test scripts), 2 on usage errors.
@@ -108,8 +121,11 @@ def curve_by_name(name):
 
 
 class Segment:
-    def __init__(self, start, e_from, e_to, dur_ns, curve_name=None, source="log"):
+    def __init__(self, start, e_from, e_to, dur_ns, curve_name=None, source="log", seen=None):
         self.start = start
+        # when the compositor knew of it (the line that started it): a render begun earlier, even
+        # after the key's own time (start), still drew the previous timeline
+        self.seen = start if seen is None else max(start, seen)
         self.e_from = e_from
         self.e_to = e_to
         self.dur = max(dur_ns, 0)
@@ -168,6 +184,8 @@ class Model:
 EVENTS = {
     "key": {"key", "keystamp", "keystamped", "keypress", "stamp"},
     "toggle": {"toggle", "anchor"},
+    "close": {"close", "commit"},
+    "cancel": {"cancel", "cancelled"},
     "segment": {"segment", "seg", "retarget", "anim", "zoom"},
     "transition": {"transition", "state", "statechange"},
     "begin": {"renderbegin", "begin", "frame", "renderstart", "rb"},
@@ -200,13 +218,14 @@ def num(v):
 
 def as_ns(x, ref):
     """x is a CLOCK_MONOTONIC time in ns, us or ms: pick the unit that puts it
-    within a day of the line's own timestamp."""
+    closest to the line's own timestamp (within a day). The closest, not the
+    first within a day: after a short uptime a time in ms is also "within a
+    day" of the line's time when read as ns."""
     if x is None:
         return None
-    day = 86400e9
-    for mul in (1.0, 1e6, 1e3):
-        if abs(x * mul - ref) < day:
-            return int(x * mul)
+    mul = min((1.0, 1e6, 1e3), key=lambda m: abs(x * m - ref))
+    if abs(x * mul - ref) < 86400e9:
+        return int(x * mul)
     return int(x)
 
 
@@ -297,6 +316,31 @@ def is_open_toggle(ev):
     return None
 
 
+def toggle_effect(ev):
+    """'open', 'close', 'skip' (declined or no change) or None (unknown: alternate)
+    for a toggle line. The plugin's toggle lines carry the state before the
+    toggle (state=), want=open|close|toggle and declined=<why>|-; its close and
+    commit lines are closes, its cancel lines an instant close."""
+    if ev.kind == "close":
+        return "close"
+    if ev.kind == "cancel":
+        return "cancel"
+    declined = ev.get("declined")
+    if declined is not None and norm(declined) not in ("", "0", "none", "false", "no"):
+        return "skip"
+    st = norm(ev.get("state") or "")
+    want = norm(ev.get("want") or "")
+    if st in ("closed", "closing", "opening", "open"):
+        opening = st in ("closed", "closing")
+        if (want == "open" and not opening) or (want == "close" and opening):
+            return "skip"
+        return "open" if opening else "close"
+    if st == "cancelled":
+        return "skip"
+    d = is_open_toggle(ev)
+    return None if d is None else ("open" if d else "close")
+
+
 def segment_from_event(ev, model):
     """A segment when the line carries one (to= plus dur= or dur_ms=)."""
     to = ev.getnum("to", "eto", "target")
@@ -308,7 +352,7 @@ def segment_from_event(ev, model):
     e_from = ev.getnum("from", "efrom", "e0")
     if e_from is None or not (-0.5 <= e_from <= 1.5):
         e_from = model.value(start)
-    return Segment(start, e_from, to, dur_ns, ev.get("curve", "bezier"), "log")
+    return Segment(start, e_from, to, dur_ns, ev.get("curve", "bezier"), "log", seen=ev.ns)
 
 
 def build(events, args):
@@ -329,9 +373,16 @@ def build(events, args):
             st = norm(ev.get("state", "pressed") or "pressed")
             if st in ("released", "release", "0", "up"):
                 continue
-            kt = ev.time("keyns", "kt", "timens", "t", "timems", "keyms", "ms", "time") or ev.ns
-            keys.append({"ns": kt, "line_ns": ev.ns, "sym": ev.get("sym", "key", "keysym", "code"),
-                         "slack": quantum(kt)})
+            kt = ev.time("keyns", "kt", "timens", "t", "timems", "keyms", "ms", "time")
+            at = ev.time("at", "stamp")  # the plugin's stamp: the key's ms time refined by its receipt
+            if kt is None or not (ev.ns - 1e9 <= kt <= ev.ns + 5e6):
+                kt, slack = (at if at is not None else ev.ns), 0.0  # not a key time (wtype sends 0)
+            elif at is not None and kt <= at <= kt + 1.05e6:
+                kt, slack = at, 0.0
+            else:
+                slack = quantum(kt)
+            keys.append({"ns": kt, "line_ns": ev.ns, "at": at, "sym": ev.get("sym", "key", "keysym", "code"),
+                         "slack": slack})
         elif ev.kind in ("toggle", "segment", "transition"):
             seg = segment_from_event(ev, model)
             if seg is not None:
@@ -339,6 +390,8 @@ def build(events, args):
                 logged_segments.append(seg)
             if ev.kind == "toggle":
                 toggles.append(ev)
+        elif ev.kind in ("close", "cancel"):
+            toggles.append(ev)
         elif ev.kind == "begin" and ev.mon is not None:
             mons[ev.mon]["pending"] = {
                 "begin": ev.ns,
@@ -381,39 +434,56 @@ def build(events, args):
     # Toggles anchored at the key that caused them (a key stamp at most 50 ms
     # before the toggle line; the plugin clamps its anchor the same way).
     key_times = sorted(k["ns"] for k in keys)
+    stamps = sorted((k["line_ns"], k["at"] if k["at"] is not None else k["ns"]) for k in keys)
     anchors = []
     for tg in toggles:
         a = tg.time("anchor", "start", "t0", "keyns", "kt")
+        if a is None and tg.kind in ("close", "cancel"):
+            if tg.kind == "close":
+                cand = [at for seen, at in stamps if tg.ns - 5e6 <= seen <= tg.ns]
+                a = cand[-1] if cand else tg.ns
+            else:
+                a = tg.ns
         if a is None:
             cand = [k for k in key_times if tg.ns - 50e6 <= k <= tg.ns]
             a = cand[-1] if cand else tg.ns
         anchors.append((a, tg))
+    anchors.sort(key=lambda x: x[0])
 
     if not logged_segments:  # infer from the toggles (design rules, see the docstring)
         target = 1.0
+        open_ns, close_ns = args.open_ms * 1e6, args.close_ms * 1e6
         for a, tg in anchors:
             e0 = model.value(a)
-            want_open = is_open_toggle(tg)
-            if want_open is None:
-                want_open = target == 1.0
+            eff = toggle_effect(tg)
+            if eff == "skip" or (eff == "close" and target == 1.0) or (eff == "cancel" and e0 >= 0.999):
+                continue  # declined, no change, or a close of something not open
             period = 1e9 / DEFAULT_HZ
+            if eff == "cancel":
+                model.add(Segment(a, e0, 1.0, 0, None, "inferred", seen=tg.ns))
+                target = 1.0
+                continue
+            want_open = (target == 1.0) if eff is None else eff == "open"
             if want_open:
-                dur = 300e6 if e0 >= 0.999 else max(300e6 * e0, period)
-                model.add(Segment(a, e0, 0.0, dur, None, "inferred"))
+                dur = open_ns if e0 >= 0.999 else max(open_ns * e0, period)
+                model.add(Segment(a, e0, 0.0, dur, None, "inferred", seen=tg.ns))
                 target = 0.0
             else:
-                model.add(Segment(a, e0, 1.0, max(220e6 * (1 - e0), period), None, "inferred"))
+                model.add(Segment(a, e0, 1.0, max(close_ns * (1 - e0), period), None, "inferred", seen=tg.ns))
                 target = 1.0
 
     # Keys that opened the overview: a segment towards the mosaic starts at
     # the key (within 1 ms before, a key time logged in ms, and 50 ms after)
     # while e was ~1 (closed).
+    # One key per opening segment: the last key at or before its start (chords such as Alt+Up
+    # log both keys within microseconds; the second one is the bind's).
     opens = []
-    for k in keys:
-        t = k["ns"]
-        seg = next((s for s in model.segs if t - 1e6 <= s.start <= t + 50e6), None)
-        if seg is not None and seg.e_to < 0.5 and model.value(seg.start - 1) >= 0.999:
-            opens.append(k)
+    for seg in model.segs:
+        if not (seg.e_to < 0.5 and model.value(seg.start - 1) >= 0.999):
+            continue
+        cand = [k for k in keys if seg.start - 50e6 <= k["ns"] <= seg.start + 1e6]
+        if cand:
+            opens.append(max(cand, key=lambda k: (k["ns"], k["line_ns"])))
     if not model.segs:  # no toggles or segments at all: every key counts
         opens = list(keys)
     return mons, keys, opens, model, logged_segments
@@ -428,7 +498,12 @@ def analyse(mons, keys, opens, model, args):
         r = {"hz": round(m["hz"], 3), "frames": len(frames)}
         iv = [(a, b) for a, b in zip(frames, frames[1:])]
         hist = Counter(max(1, round((b["ts"] - a["ts"]) / period)) for a, b in iv)
-        anim = [(a, b) for a, b in iv if model.animating(a["ts"], period) and model.animating(b["ts"], period)]
+        def in_anim(a, b):  # both frames inside one animation, or across a reversal (not an idle gap)
+            if not (model.animating(a["ts"], period) and model.animating(b["ts"], period)):
+                return False
+            sa, sb = model.segment_at(a["ts"]), model.segment_at(b["ts"])
+            return sa is sb or sb.start <= sa.end
+        anim = [(a, b) for a, b in iv if in_anim(a, b)]
         hist_anim = Counter(max(1, round((b["ts"] - a["ts"]) / period)) for a, b in anim)
         r["intervals"] = dict(sorted(hist.items()))
         r["intervals_in_animation"] = dict(sorted(hist_anim.items()))
@@ -436,14 +511,18 @@ def analyse(mons, keys, opens, model, args):
         r["over_1_5_periods_in_animation"] = sum(1 for a, b in anim if b["ts"] - a["ts"] > 1.5 * period)
         r["max_interval_ms"] = max(((b["ts"] - a["ts"]) / 1e6 for a, b in iv), default=None)
 
-        lat, first_err, missing = [], [], 0
+        lat, first_err, first_err_pred, missing = [], [], [], 0
         per_key = []
         for k in opens:
             hit = next((f for f in frames if f["ts"] >= k["ns"] and f["e"] is not None and f["e"] <= args.threshold
                         and f["ts"] - k["ns"] <= args.window_ms * 1e6), None)
-            # the first frame that could react to the key: rendered after it
+            # the first frame that could react to the key: rendered after it (after the
+            # compositor got it, when the plugin logged that: its key line's own time)
+            earliest = k["ns"] + k["slack"]
+            if k.get("at") is not None:
+                earliest = max(earliest, k["line_ns"])
             first = next((f for f in frames if f["ts"] >= k["ns"] and f["e"] is not None
-                          and (f["begin"] is None or f["begin"] >= k["ns"] + k["slack"])), None)
+                          and (f["begin"] is None or f["begin"] >= earliest)), None)
             entry = {"key_ns": k["ns"]}
             if hit is None:
                 missing += 1
@@ -460,11 +539,17 @@ def analyse(mons, keys, opens, model, args):
                     seg = model.segment_at(first["ts"])
                     span = abs(seg.e_to - seg.e_from) if seg else 1.0
                     first_err.append(abs(first["e"] - exp) / (span or 1.0))
+                if model.segs and first["pred"] is not None:
+                    seg = model.segment_at(first["pred"])
+                    span = abs(seg.e_to - seg.e_from) if seg else 1.0
+                    first_err_pred.append(abs(first["e"] - model.value(first["pred"])) / (span or 1.0))
             per_key.append(entry)
         r["latency_ms"] = {"n": len(lat), "missing": missing, "p50": pct(lat, 50), "p95": pct(lat, 95),
                            "max": max(lat) if lat else None, "min": min(lat) if lat else None}
         r["first_frame_e_error"] = {"n": len(first_err), "max": max(first_err) if first_err else None,
                                     "within_10pct": sum(1 for x in first_err if x <= 0.10)}
+        r["first_frame_e_error_at_predicted"] = {"n": len(first_err_pred), "max": max(first_err_pred) if first_err_pred else None,
+                                                 "within_10pct": sum(1 for x in first_err_pred if x <= 0.10)}
         if args.per_key:
             r["per_key"] = per_key
 
@@ -475,8 +560,10 @@ def analyse(mons, keys, opens, model, args):
             sa, sb = model.segment_at(a["ts"]), model.segment_at(b["ts"])
             if sa is None or sa is not sb or not (sa.start <= a["ts"] and b["ts"] <= sa.end + period):
                 continue
-            if a["begin"] is not None and a["begin"] < sa.start + quantum(sa.start):
+            if a["begin"] is not None and a["begin"] < max(sa.start + quantum(sa.start), sa.seen):
                 continue  # rendered before the segment existed (the key came during its render)
+            if b["begin"] is not None and b["begin"] < sa.seen:
+                continue
             d_act = b["e"] - a["e"]
             d_exp = sa.value(b["ts"]) - sa.value(a["ts"])
             err = abs(d_act - d_exp)
@@ -486,6 +573,31 @@ def analyse(mons, keys, opens, model, args):
             if abs(d_exp) > args.delta_floor:  # relative errors of near-zero changes say nothing
                 de_err.append(err / abs(d_exp))
         r["delta_e"] = {"pairs": de_n, "within_tolerance": de_ok, "worst_relative": max(de_err) if de_err else None}
+
+        # The same at the renders' predicted presentation times: e is computed there, so this
+        # checks the timeline (anchors, durations, reversals) independently of how presentation
+        # is reported (in the nested headless harness "presented" is the commit, about a refresh
+        # before the predicted vblank).
+        dp_n, dp_ok, dp_err = 0, 0, []
+        for a, b in iv:
+            if a["e"] is None or b["e"] is None or a["pred"] is None or b["pred"] is None:
+                continue
+            sa, sb = model.segment_at(a["pred"]), model.segment_at(b["pred"])
+            if sa is None or sa is not sb or not (sa.start <= a["pred"] and b["pred"] <= sa.end + period):
+                continue
+            if a["begin"] is not None and a["begin"] < max(sa.start + quantum(sa.start), sa.seen):
+                continue
+            if b["begin"] is not None and b["begin"] < sa.seen:
+                continue
+            d_act = b["e"] - a["e"]
+            d_exp = sa.value(b["pred"]) - sa.value(a["pred"])
+            err = abs(d_act - d_exp)
+            dp_n += 1
+            dp_ok += err <= max(args.delta_tol * abs(d_exp), args.delta_floor)
+            if abs(d_exp) > args.delta_floor:
+                dp_err.append(err / abs(d_exp))
+        r["delta_e_at_predicted"] = {"pairs": dp_n, "within_tolerance": dp_ok,
+                                     "worst_relative": max(dp_err) if dp_err else None}
 
         pe = [abs(f["pred"] - f["ts"]) / 1e6 for f in frames if f["pred"] is not None]
         r["prediction_error_ms"] = {"n": len(pe), "p50": pct(pe, 50), "p95": pct(pe, 95), "max": max(pe) if pe else None}
@@ -521,10 +633,19 @@ def print_report(rep, skipped, unknown, file=sys.stdout):
         if fe["n"]:
             p(f"  first frame after the key: e within 10% of the curve in {fe['within_10pct']}/{fe['n']} "
               f"(worst {fe['max'] * 100:.1f}% of the segment)")
+        fp = r.get("first_frame_e_error_at_predicted")
+        if fp and fp["n"]:
+            p(f"  ... at its predicted time: e within 10% of the curve in {fp['within_10pct']}/{fp['n']} "
+              f"(worst {fp['max'] * 100:.1f}% of the segment)")
         de = r["delta_e"]
         if de["pairs"]:
             worst = "-" if de["worst_relative"] is None else f"{de['worst_relative'] * 100:.1f}%"
             p(f"  delta-e vs curve: {de['within_tolerance']}/{de['pairs']} pairs within tolerance, worst relative {worst}")
+        dp = r.get("delta_e_at_predicted")
+        if dp and dp["pairs"]:
+            worst = "-" if dp["worst_relative"] is None else f"{dp['worst_relative'] * 100:.1f}%"
+            p(f"  delta-e vs curve at the predicted times: {dp['within_tolerance']}/{dp['pairs']} pairs within tolerance, "
+              f"worst relative {worst}")
         pe = r["prediction_error_ms"]
         if pe["n"]:
             p(f"  prediction error: p50 {fmt_ms(pe['p50'])} ms, p95 {fmt_ms(pe['p95'])} ms, max {fmt_ms(pe['max'])} ms")
@@ -647,7 +768,8 @@ def selftest_variant(variant, verbose):
         with os.fdopen(fd, "w") as f:
             f.write("\n".join(lines) + "\n")
         ns = argparse.Namespace(hz=None, threshold=0.95, window_ms=1000.0, delta_tol=0.10, delta_floor=0.002,
-                                per_key=True, max_p95_ms=None, max_ms=None, max_interval=None)
+                                per_key=True, max_p95_ms=None, max_ms=None, max_interval=None, open_ms=300.0,
+                                close_ms=220.0)
         events, skipped, unknown = parse([path])
         mons, keys, opens, model, logged = build(events, ns)
         rep = analyse(mons, keys, opens, model, ns)
@@ -712,6 +834,8 @@ def main():
     ap.add_argument("--window-ms", type=float, default=1000.0, help="max key -> frame time considered (default 1000)")
     ap.add_argument("--delta-tol", type=float, default=0.10, help="relative delta-e tolerance (default 0.10)")
     ap.add_argument("--delta-floor", type=float, default=0.002, help="absolute delta-e tolerance floor (default 0.002)")
+    ap.add_argument("--open-ms", type=float, default=300.0, help="the plugin's open_ms (default 300)")
+    ap.add_argument("--close-ms", type=float, default=220.0, help="the plugin's close_ms (default 220)")
     ap.add_argument("--per-key", action="store_true", help="list every opening key")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     ap.add_argument("--max-p95-ms", type=float, help="exit 1 if any output's latency p95 exceeds this")

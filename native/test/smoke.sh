@@ -248,7 +248,7 @@ bind("Alt_L", "alt-release", { release = true, transparent = true, ignore_mods =
 hl.window_rule({ name = "smoke-conflog-ws11", match = { class = "^smoke-conflog$" }, workspace = "11" })
 hl.config({ cursor = { invisible = true } })
 LUA
-start_instance() { HARNESS_EXTRA="$H/smoke-extra.lua" "$HS/start.sh" 2 > "$H/smoke-start.log" 2>&1; }
+start_instance() { HARNESS_NO_KEEPER=1 HARNESS_EXTRA="$H/smoke-extra.lua" "$HS/start.sh" 2 > "$H/smoke-start.log" 2>&1; }   # its own keeper below
 STARTED=1   # from here on, cleanup runs stop.sh
 if ! start_instance; then
   # start.sh can take a Hyprland that has not exec'ed yet for a dead one (its first liveness

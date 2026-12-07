@@ -30,8 +30,8 @@
 #            with -fvisibility=hidden (and passes the same plugin built without it).
 #
 # The builds are of the current tree: build.sh into ~/.cache/omaspaces-native/t9/builds; for
-# the successive ids, a copy of build.sh, symgate.sh and src/ in ~/.cache/omaspaces-native/t9/salt
-# with an extra src/salt.txt (build.sh has no salt knob), one output folder per id.
+# the successive ids, build.sh with OMASPACES_BUILD_SALT=t9-<n> (the same sources under another
+# id), one output folder per id in ~/.cache/omaspaces-native/t9/ids.
 # Work files and the summary: ~/.cache/omaspaces-native/t9/run (replaced at every run).
 # Exit status: 0 every case passed; 1 a case failed; 2 bad arguments or a missing tool.
 set -uo pipefail
@@ -62,7 +62,7 @@ for t in jq flock timeout awk sed g++ pkg-config readelf nm python3 pgrep stat; 
 done
 
 export HARNESS_INSTANCE=scripts
-unset HARNESS_EXTRA HARNESS_DIR
+unset HARNESS_EXTRA HARNESS_DIR OMASPACES_BUILD_SALT   # the main build is the tree's own id
 # shellcheck source=harness/lib.sh
 source "$HS/lib.sh"          # H, STATE, LOGS, OUT, XDGR, RUNTIME, HYPR_CONF, pid_is, read_state
 
@@ -717,13 +717,11 @@ APICALL EXPORT void PLUGIN_EXIT() {}
 EOF
   plugin_cc "$STUB" "$T9C/stub/refuse.cpp"
 }
-build_salted() {  # N: the current tree with src/salt.txt = n, each id in its own folder
+build_salted() {  # N: the current tree under N salted ids (OMASPACES_BUILD_SALT), each in its own folder
   local n so t0=$SECONDS
-  rm -rf "$T9C/salt" "$T9C/ids"; mkdir -p "$T9C/salt"
-  cp -a "$NATIVE/build.sh" "$NATIVE/symgate.sh" "$T9C/salt/" && cp -a "$NATIVE/src" "$T9C/salt/src" || return 1
+  rm -rf "$T9C/salt" "$T9C/ids"
   for (( n = 1; n <= $1; n++ )); do
-    echo "t9 salt $n" > "$T9C/salt/src/salt.txt"
-    so=$(OMASPACES_JOBS=2 OMASPACES_BUILD_DIR="$T9C/ids/$n" "$T9C/salt/build.sh" 2>> "$W/builds.log" | tail -n1)
+    so=$(OMASPACES_BUILD_SALT="t9-$n" OMASPACES_JOBS=2 OMASPACES_BUILD_DIR="$T9C/ids/$n" "$NATIVE/build.sh" 2>> "$W/builds.log" | tail -n1)
     [[ -f $so ]] || return 1
     SALT[n]=$so
   done
@@ -884,7 +882,7 @@ bcase() { CASE="real-$1" PROB=() RC=""; : > "$BF/notify.log"; : > "$BF/hyprctl.l
 bstart() {  # the "scripts" instance, 1 output; one retry (start.sh can misjudge a Hyprland not yet exec'ed)
   local i
   for i in 1 2; do
-    if HARNESS_EXTRA="$W/b/extra.lua" "$HS/start.sh" 1 >> "$W/b/start.log" 2>&1; then
+    if HARNESS_NO_KEEPER=1 HARNESS_EXTRA="$W/b/extra.lua" "$HS/start.sh" 1 >> "$W/b/start.log" 2>&1; then   # its own keeper
       STARTED=1; NSIG=$(read_state sig); return 0
     fi
     STARTED=1

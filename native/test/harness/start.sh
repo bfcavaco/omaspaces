@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Start a nested test world: headless sway host + nested Hyprland with N
 # headless 2560x1440 outputs (default 2, max 3). Prints the signature/socket.
-#   usage: [HARNESS_INSTANCE=name] [HARNESS_EXTRA=/path/extra.lua] start.sh [N_OUTPUTS]
+#   usage: [HARNESS_INSTANCE=name] [HARNESS_EXTRA=/path/extra.lua] [HARNESS_NO_KEEPER=1] start.sh [N_OUTPUTS]
 # The instance lives in $HOME/.cache/omaspaces-harness/<name>/; its conf/ is a
 # fresh copy of this folder's conf/ (plus HARNESS_EXTRA as conf/extra.lua).
+# It ends by starting a keyboard keeper (vkbd --idle), unless HARNESS_NO_KEEPER=1.
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 
@@ -100,6 +101,20 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 hctl -j monitors | python3 -I "$TOOLS_SRC/fmt_monitors.py"
+
+# 5. A keyboard that stays, like a real one (../tools/vkbd --idle, client "keeper-kbd"): the
+#    nested seat has the keyboard capability only while a virtual keyboard exists, so without
+#    it clients have no keyboard until the first injected key and can miss that key (pitfall
+#    15). HARNESS_NO_KEEPER=1 skips it (smoke.sh and t9_load.sh start their own). A failure is
+#    only noted. No pointer keeper: see the README.
+if [[ ${HARNESS_NO_KEEPER:-0} != 1 ]]; then
+  if tb=$("$HARNESS_SRC/../tools/build.sh" vkbd 2>> "$LOGS/keeper-build.log" | tail -n1) && [[ -x $tb/vkbd ]]; then
+    "$HARNESS_SRC/run-client.sh" keeper-kbd "$tb/vkbd" --idle --log "$LOGS/keeper-kbd.log" > /dev/null 2>&1 \
+      || note "the keyboard keeper did not start (see $LOGS/client-keeper-kbd.log)"
+  else
+    note "building vkbd failed (see $LOGS/keeper-build.log): no keyboard keeper"
+  fi
+fi
 echo "INSTANCE=$INSTANCE"
 echo "HARNESS_DIR=$H"
 echo "SIG=$sig"

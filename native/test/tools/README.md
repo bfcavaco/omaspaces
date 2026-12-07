@@ -233,35 +233,56 @@ count over 1.5 periods), key-to-first-frame latency (from the key's own time to
 the presentation of the first frame with e <= 0.95) with p50/p95/max, the
 first frame's e against the curve, delta-e between consecutive presented
 frames against the curve's change between their timestamps, the prediction
-error |predicted t - presented| and render begin-to-post times.
+error |predicted t - presented| and render begin-to-post times. The first
+frame's e and delta-e are also checked at the times the plugin predicted (the
+`t=` of each `begin` line): "... at its predicted time" and "delta-e vs curve
+at the predicted times".
 
-Accepted lines: `<ns> <event> key=value ...`; event names are matched without
-case or punctuation:
+**Headless timing.** In the nested harness a `presented` event comes at the
+commit, about one refresh before the vblank the plugin predicted (aquamarine
+paces frames with a timer; there is no vblank). There the prediction error is
+about one refresh, the latency runs from the key to the commit of the first
+zoomed frame, and the checks at presented times fail by construction. Read the
+"at predicted" lines (the plugin's own consistency) and the latencies as
+relative numbers; absolute latency and the prediction error (O24) need real DRM
+page flips.
 
-| Meaning | Event names | Keys |
-|---|---|---|
-| key stamp | `key`, `key_stamp`, `keystamped`, `keypress` | `key_ns=` or `time_ms=` (the key's own time), `state=pressed\|released`, `sym=` |
-| toggle | `toggle`, `anchor` | `anchor=`/`start=` ns, `dir=open\|close` |
-| segment | `segment`, `seg`, `retarget`, `anim`, `zoom` | `from= to= start= dur_ms=\|dur= curve=` |
-| transition | `transition`, `state` | state names, may carry a segment |
-| render begin | `render_begin`, `begin`, `frame` | `mon= t=\|predicted= e= serial=` |
-| render end | `render_post`, `post` | `mon= serial=` |
-| presented | `presented`, `present` | `mon= t=\|when=\|ts= [e=] [serial=]` |
+Lines are `<ns> <event> key=value ...`; event names are matched without case
+or punctuation. The plugin's events (see `native/README.md`, Timing log) and
+how they are read:
 
-`post_windows`, `wake`, `pump`, `preblur`, `culled` and `fault` are counted as
-"not analysed"; unknown events and malformed lines are counted and skipped.
-Times in ms or us are recognised near the line's own timestamp. Curves:
-`easeOutQuint` (default, bezier 0.23,1,0.32,1), `qml` (0.3,0,0.15,1),
-`outCubic`, `linear`, `bezier:x1,y1,x2,y2`. Without segment lines, segments
-are inferred from toggles with the design's rules (open 1 -> 0 in 300 ms from
-the key; a toggle while opening reverses to 1 in 220 x (1 - e0) ms; while
-closing, to 0 in 300 x e0 ms).
+| Meaning | The plugin writes | Also accepted | Keys used |
+|---|---|---|---|
+| key stamp | `key code= time_ms= at= age_ms=` | `key_stamp`, `keystamped`, `keypress`, `stamp` | `time_ms=` (the key's own time), refined by `at=` (the plugin's stamp) when `at` lies within 1.05 ms after it; a missing or implausible time (wtype sends 0) falls back to `at=`, else the line's time. Also `key_ns=`, `state=pressed\|released` |
+| toggle | `toggle source= want= state= anchor= key_age_ms= declined= e=` | `anchor` | `state=` (the state before the toggle), `want=open\|close\|toggle`, `declined=<why>\|-`, `anchor=` ns; without `state=`: `dir=open\|close` |
+| close | `close`, `commit` | | a close anchored at the last key stamped within 5 ms before the line, else at the line |
+| cancel | `cancel` | `cancelled` | an instant close at the line's time |
+| transition | `state from= to= serial= announce=` | `transition` | state names; may carry a segment |
+| segment | (none) | `segment`, `seg`, `retarget`, `anim`, `zoom` | `from= to= start= dur_ms=\|dur= curve=` |
+| render begin | `begin mon= render= ctx= snap= cap= t= lead_ms= state= e=` | `render_begin`, `frame` | `mon= t=` (predicted presentation) `e=` |
+| render end | `post` | `render_post` | `mon=` |
+| presented | `presented mon= t= state=` | `present`, `presentation` | `mon= t=` |
+
+`pump`, `wake`, `preblur`, `culled`, `fault`, `load` and `unload` are counted
+as "not analysed"; the plugin's other events (`draw`, `input`, `keyact`, ...),
+unknown events and malformed lines are counted and skipped. Times in ms or us
+are converted to ns by the unit that puts them closest to the line's own
+timestamp. Curves: `easeOutQuint` (default, bezier 0.23,1,0.32,1), `qml`
+(0.3,0,0.15,1), `outCubic`, `linear`, `bezier:x1,y1,x2,y2`. The plugin writes no
+segment lines, so segments are inferred from its toggles with its own rules:
+open 1 -> 0 in `--open-ms` from the anchor; a toggle while opening or open
+reverses to 1 in max(1 refresh, `--close-ms` x (1 - e0)); while closing, back to
+0 in max(1 refresh, `--open-ms` x e0). Declined toggles and toggles that change
+nothing are skipped. Each opening from the closed desktop takes one key for the
+latency: the last one stamped from 50 ms before its start to 1 ms after.
 
 Options: `--hz` (default: from the log, else measured, else 59.951),
 `--threshold 0.95`, `--window-ms 1000`, `--delta-tol 0.10`,
-`--delta-floor 0.002`, `--per-key`, `--json`. Checks for scripts, exit 1 when
-violated: `--max-p95-ms MS`, `--max-ms MS`, `--max-interval N` (more than N
-animation intervals over 1.5 refreshes). T1's limits at 59.951 Hz:
+`--delta-floor 0.002`, `--open-ms 300`, `--close-ms 220` (the plugin's
+`open_ms` and `close_ms`), `--per-key`, `--json`. Checks for scripts, exit 1
+when violated: `--max-p95-ms MS`, `--max-ms MS`, `--max-interval N` (more than N
+animation intervals over 1.5 refreshes). T1's limits at 59.951 Hz (meaningful
+on real hardware only, see above):
 
 ```sh
 python3 -I presented.py "$H/xdg/state/omaspaces/timing.log" --max-p95-ms 20.7 --max-ms 37.4 --max-interval 0
@@ -270,11 +291,8 @@ python3 -I presented.py "$H/xdg/state/omaspaces/timing.log" --max-p95-ms 20.7 --
 `--selftest` builds a synthetic 3-output log (one output skipping the first
 vblank after each key, a 50 ms double press, logged and inferred segments,
 ms-rounded key times, junk lines) and checks every number against the known
-answer.
-
-Status: written against design 11.1; when this was committed the plugin's
-`tlog` call sites did not exist yet, so the event names above are the
-design's. Re-check against the first real log.
+answer. Checked on real plugin logs: the integration run's 20 Alt+Up cycles on
+3 outputs (see `native/docs/status.md`).
 
 ## framediff.py
 

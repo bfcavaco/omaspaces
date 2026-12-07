@@ -118,6 +118,8 @@ static void request_frame(void) {
 }
 
 static void draw_and_commit(bool full_damage) {
+    if (!surface)  // torn down (exit): a late kbd_leave or ptr_leave must not draw
+        return;
     struct shmbuf* b = shmbuf_pick(shm, bufs, NBUF, width, height, false);
     if (b) {
         redraw(b);
@@ -530,11 +532,17 @@ int main(int argc, char** argv) {
         }
     }
     if (status == 0) {
+        // The roundtrip below still dispatches events of live objects (the compositor answers the
+        // surface's destruction with wl_keyboard.leave and wl_pointer.leave, whose handlers redraw):
+        // nothing may draw into the destroyed surface (that was a SIGSEGV in wl_surface_attach).
+        configured = false;
         if (frame_cb)
             wl_callback_destroy(frame_cb);
+        frame_cb = NULL;
         xdg_toplevel_destroy(toplevel);
         xdg_surface_destroy(xsurface);
         wl_surface_destroy(surface);
+        toplevel = NULL, xsurface = NULL, surface = NULL;
         for (int i = 0; i < NBUF; i++)
             shmbuf_destroy(&bufs[i]);
         wl_display_roundtrip(dpy);

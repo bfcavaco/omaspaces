@@ -266,7 +266,7 @@ echo "gates: ok (pid $pid, abiHash $abi, build-id $b_run)"
 
 # 4. Build (only when the id changed); a struck id stops here.
 echo "build: $BUILD"
-if ! so_out=$("$BUILD" 9>&- 3>&-); then
+if ! so_out=$(env -u OMASPACES_BUILD_SALT "$BUILD" 9>&- 3>&-); then   # the real id, never a test salt
   note normal "Não carregado: a compilação falhou; ver $LOG. Alt+Up continua no QML."
   exit 1
 fi
