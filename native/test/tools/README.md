@@ -1,0 +1,372 @@
+# Omaspaces native: test tools
+
+Test tools of design section 11.1, for the nested Hyprland of the test harness
+(`native/test/harness`). They never touch the live session: the C tools refuse
+to connect anywhere but the harness's nested compositor, and the Python tools
+only read logs and recordings.
+
+| Tool | What it is for |
+|---|---|
+| `vkbd` | virtual keyboard with the standard "us" keymap and millisecond-exact sequences (`'alt+up' 50 'alt+up'`) |
+| `layerclient` | a wlr-layer-shell surface on any layer: wallpaper, bar, card or overlay stand-ins, optionally live (moving bar and counter) |
+| `lockclient` | ext-session-lock client without a password: locks, logs every key, unlocks on a signal or a timer |
+| `conflog` | xdg-toplevel window that logs configures (including `suspended`), focus, keys, pointer and frame callbacks |
+| `presented.py` | analyses the plugin's `debug_timing` log: presented intervals, key-to-frame latency, delta-e against the curve |
+| `framediff.py` | per-region differences between the frames of a recording (ghost and liveness checks) |
+| `../pages/video.html` | local page: canvas redrawn on every animation frame next to a `<video>` given in the query string |
+
+## Build
+
+```sh
+native/test/tools/build.sh            # all four C tools; prints the output folder
+native/test/tools/build.sh --force vkbd
+```
+
+Binaries go to `$HOME/.cache/omaspaces-native/tools/` (override with
+`OMASPACES_TOOLS_DIR`; a folder inside the repository is refused). The client
+code of the protocols is generated there, in `gen/`, by `wayland-scanner`:
+xdg-shell and ext-session-lock-v1 from the system's wayland-protocols,
+wlr-layer-shell v5 and virtual-keyboard v1 from `proto/` (this system installs
+no XML for those two; both were reconstructed and checked against the wire
+signatures in Hyprland 0.57.2). Needs gcc, pkg-config, wayland-scanner,
+libwayland-client and libxkbcommon. The build is warning-free with
+`-Wall -Wextra -Wshadow -Wformat=2`. A tool is rebuilt only when its sources
+or protocol XML are newer.
+
+The Python tools need only `python3 -I` (standard library) and, for
+`framediff.py`, ffmpeg and ffprobe.
+
+## The harness guard (all C tools)
+
+Before sending anything, every C tool checks, and exits with status 3 and the
+reason (`REFUSING: ...`) on any failure:
+
+- `HARNESS_DIR` is set, absolute and a folder; `WAYLAND_SOCKET` is unset;
+- `WAYLAND_DISPLAY` is a plain `wayland-N` and equals `$HARNESS_DIR/state/wl_socket`,
+  a socket in `$XDG_RUNTIME_DIR`;
+- `state/sig` is a well-formed signature that is not in `state/live.sigs` (the
+  instances that existed before `start.sh`, the live session among them), and
+  `HYPRLAND_INSTANCE_SIGNATURE`, if set, is not live and equals it;
+- that instance's `hyprland.lock` names `state/hypr.pid` and this socket, no
+  live instance's lock file names either, and no other instance claims the socket;
+- `/proc/<pid>/cmdline` of that pid has `$HARNESS_DIR/conf/hyprland.lua` and
+  its environment has `HARNESS_DIR=$HARNESS_DIR`;
+- after connecting, `SO_PEERCRED` of the socket is that pid (and our uid).
+
+`run-client.sh` sets all of this up. `vkbd --check-env` runs only the checks
+(no connection) and prints `ok sig=... wl=... pid=...`.
+
+## Running them
+
+All examples assume:
+
+```sh
+HS=native/test/harness                    # start.sh, run-client.sh, hctl.sh, rec.sh, shot.sh
+T=$HOME/.cache/omaspaces-native/tools
+H=$HOME/.cache/omaspaces-harness/default  # the instance dir (HARNESS_DIR)
+```
+
+Long-lived clients: `$HS/run-client.sh NAME CMD...` (log in
+`$H/logs/client-NAME.log`, pid in `$H/state/clients/NAME.pid`, stopped by
+`stop.sh`). One-shot tools: `$HS/run-client.sh -f CMD...`.
+
+The C tools log one event per line, `<CLOCK_MONOTONIC ns> <event> key=value ...`,
+the same shape as the plugin's `debug_timing` log, so logs can be merged and
+sorted. `--log PATH` writes to a file (line-buffered), `--log -` to stdout.
+Key events carry the key's own time (`time_ms`, CLOCK_MONOTONIC ms, like
+libinput) and `lag_ms` = receipt minus that time.
+
+## vkbd
+
+```
+vkbd [--hold MS] [--type-delay MS] [--settle MS] [--log PATH|-] [-f FILE|-]
+     [--dry-run|--check-env] STEP...
+vkbd --idle [--log PATH|-]
+```
+
+Steps run in order on an absolute schedule (pauses and holds never drift):
+
+| Step | Meaning |
+|---|---|
+| `CHORD` | tap: press the keys in order, release in reverse (`alt+up`, `super+1`, `ctrl+alt+code:11`, `Return`) |
+| `NUMBER`, `sleep:NUMBER` | pause in ms after the previous step |
+| `key:CHORD` | tap, for a chord that is a bare number (`key:1`) |
+| `press:CHORD` / `release:CHORD` | hold / let go (released in reverse order) |
+| `type:TEXT` | ASCII text, Shift added where the "us" layout needs it |
+
+Keys: `a`-`z`, `0`-`9`, `Up Down Left Right`, `Return` (`enter`), `Escape`
+(`esc`), `Tab`, `Home`, `End`, `space`, `Delete` (`del`), `BackSpace`,
+`Prior`/`Next` (`pgup`/`pgdn`), `Insert`, `F1`-`F24`, `KP_Enter`, any other
+keysym name of the "us" layout (case-insensitive), `code:NN` (XKB keycode as in
+Hyprland binds, evdev + 8) and `evdev:NN`. Keypad digits need NumLock in "us":
+use `code:NN` for them. Modifiers: `ctrl shift alt super` (`logo win meta
+mod4`), `altgr`/`ralt`, `rctrl`, `rshift`, `rsuper`.
+
+Options: `--hold MS` press-to-release time of a tap (default 0: both in the
+same batch, so `'alt+up' 50 'alt+up'` presses 50 ms apart); `--type-delay MS`
+between the characters of `type:`; `-f FILE` reads more steps (whitespace
+separated, `#` comments); `--dry-run` resolves and prints the steps without
+connecting; `--settle MS` (default 100) see below; `--idle` attaches a keyboard
+and sends nothing until SIGTERM/SIGINT. Keys still held at the end or on a
+signal are released. Exit 0, 1 error, 2 usage, 3 refused, 130 interrupted.
+
+```sh
+$HS/run-client.sh kbd $T/vkbd --idle                  # once per harness session (see below)
+$HS/run-client.sh -f $T/vkbd alt+up                   # one Alt+Up
+$HS/run-client.sh -f $T/vkbd --log - alt+up 50 alt+up # double press, 50 ms apart
+$HS/run-client.sh -f $T/vkbd press:alt up 30 up release:alt   # Alt held over both taps
+$HS/run-client.sh -f $T/vkbd --hold 80 super+1
+$HS/run-client.sh -f $T/vkbd 'type:Hello, world!' Return
+$HS/run-client.sh -f $T/vkbd --dry-run ctrl+alt+Delete
+```
+
+Behaviour of the nested Hyprland that vkbd handles:
+
+- **The seat has a keyboard only while a virtual keyboard exists.** When the
+  first one appears, clients bind `wl_keyboard`, and a key sent at once can be
+  lost by a client still binding (seen with lockclient). Keep one
+  `vkbd --idle` running for the whole session (like a real keyboard); without
+  it, vkbd waits `--settle` ms before its first step whenever the seat had no
+  keyboard. The same holds for the pointer: keep a `tools/vptr ... sleep 600000`
+  running if a client must not miss its first pointer event.
+- **Modifiers must be sent explicitly.** Hyprland does not derive them from
+  virtual key events; vkbd sends a `modifiers` request after every key that
+  changes them (without it, Alt+Up binds do not fire and clients see no Alt).
+- Hyprland delivers each modifier change to clients twice; keys once.
+- The keymap is the standard evdev/pc105/us keymap compiled with the
+  `XKB_DEFAULT_*` environment ignored, so binds match both by keycode and by
+  keysym. Measured: every Alt+Up press fired the test bind exactly once
+  (single, 50 ms double, 0 ms triple, Alt held over two taps).
+
+## layerclient
+
+```
+layerclient [--layer background|bottom|top|overlay] [--namespace NAME] [--color RRGGBB[AA]]
+            [--moving] [--box X,Y,W,H | --edge top|bottom|left|right [--thickness N]]
+            [--exclusive N] [--keyboard none|exclusive|on_demand] [--output NAME]
+            [--seconds N] [--log PATH|-] [--log-frames]
+```
+
+Defaults: layer `top`, namespace `omaspaces-test`, colour `3060a0` (`AA` < `ff`:
+translucent), full output, exclusive zone -1 (or the thickness with `--edge`,
+default 48), keyboard `none`. `--moving` redraws on every frame callback a bar
+that crosses the surface in about a second and a 6-digit frame counter, so
+recordings show whether the layer is live; without it the surface is drawn
+once. `--output` takes a `wl_output` name (`NESTED-2`). SIGUSR1 unmaps
+(destroys the surface), the next SIGUSR1 maps it again; SIGINT/SIGTERM exit
+cleanly; the compositor's `closed` exits. Log events: `map`, `configure`,
+`closed`, `unmap`, `frame` (with `--log-frames`), `exit`.
+
+```sh
+$HS/run-client.sh wall $T/layerclient --layer background --namespace test-wall --color 203040 --output NESTED-1
+$HS/run-client.sh bar  $T/layerclient --layer top --edge top --thickness 40 --namespace test-bar --output NESTED-1
+$HS/run-client.sh card $T/layerclient --layer bottom --box 200,200,800,500 --moving --output NESTED-2
+$HS/run-client.sh qml  $T/layerclient --layer overlay --namespace bfcavaco-omaspaces --keyboard exclusive --color 00000080
+kill -USR1 "$(cat $H/state/clients/card.pid)"      # unmap; again to map
+```
+
+Note: Hyprland fades layers in and out (about half a second in the harness
+config, in steps of 1-2 luma levels per frame at the end); see framediff.py.
+
+## lockclient
+
+```
+lockclient [--color RRGGBB] [--seconds N] [--log PATH|-]
+```
+
+Locks with ext-session-lock-v1, draws the colour (default `601818`) and the
+number of key presses on every output (outputs added later too), logs every
+keyboard event, and unlocks on SIGUSR1 (or SIGINT/SIGTERM/SIGHUP) or after
+`--seconds N`. If the compositor never sends `locked` within 2 s the lock is
+destroyed. Log events: `lock_requested`, `configure`, `locked`, `finished`,
+`kbd_keymap`, `kbd_enter` (keys already held), `kbd_leave`, `key` (`time_ms`,
+`lag_ms`, `sym`), `mods`, `unlock_requested`, `unlocked`/`not_locked`.
+Exit 0 locked and unlocked, 1 never locked or error, 2 usage, 3 refused.
+
+```sh
+$HS/run-client.sh lock $T/lockclient --log $H/out/lock.log
+$HS/run-client.sh -f $T/vkbd a b alt+up               # keys go to the lock screen, binds do not fire
+kill -USR1 "$(cat $H/state/clients/lock.pid)"         # unlock
+$HS/run-client.sh -f $T/lockclient --seconds 5 --log -
+```
+
+## conflog
+
+```
+conflog [--app-id ID] [--title TEXT] [--size WxH] [--color RRGGBB] [--log PATH|-]
+        [--motion] [--no-frame-log]
+```
+
+An xdg-toplevel (xdg_wm_base v6, so the compositor can send `suspended`) that
+logs `configure` (size, `states=`, `suspended=`, `activated=`), `configure_ack`,
+`close` (and exits), `bounds`, `wm_caps`, `surface_enter`/`surface_leave`,
+`frame` (`n`, `cb_ms`, `dt_ms` since the previous callback; off with
+`--no-frame-log`), `kbd_enter`/`kbd_leave`, `key`, `mods`, `ptr_enter`/`ptr_leave`,
+`button` (`lag_ms`), `axis` and, with `--motion`, `motion`. It redraws a
+6-digit counter on every frame callback and four status squares at the top
+left: activated green, suspended red, keyboard focus yellow, pointer inside blue.
+
+```sh
+$HS/run-client.sh clog $T/conflog --app-id clog --log $H/out/clog.log
+$HS/hctl.sh dispatch 'hl.dsp.focus({ workspace = 12 })'   # hide it: configure ... suspended=1
+grep -E ' (configure|frame) ' $H/out/clog.log | tail
+```
+
+Measured in the harness: `suspended` arrived about 12 ms after its workspace
+was hidden; frame callbacks continued during the workspace slide (about 0.7 s)
+and then stopped; on showing it again, `suspended` cleared and callbacks
+resumed at the refresh rate within about 13 ms.
+
+## presented.py
+
+```
+python3 -I presented.py [OPTIONS] LOG [LOG...]       # '-' reads stdin
+python3 -I presented.py --selftest
+```
+
+Reads the plugin's `debug_timing` log (`hl.config({ plugin = { omaspaces =
+{ debug_timing = 1 } } })`; `timing.log` in the plugin's state folder,
+`$XDG_STATE_HOME/omaspaces`, which in the harness is
+`$HARNESS_DIR/xdg/state/omaspaces`). Per output it prints: presented
+intervals in refresh periods (overall and inside zoom animations, with the
+count over 1.5 periods), key-to-first-frame latency (from the key's own time to
+the presentation of the first frame with e <= 0.95) with p50/p95/max, the
+first frame's e against the curve, delta-e between consecutive presented
+frames against the curve's change between their timestamps, the prediction
+error |predicted t - presented| and render begin-to-post times.
+
+Accepted lines: `<ns> <event> key=value ...`; event names are matched without
+case or punctuation:
+
+| Meaning | Event names | Keys |
+|---|---|---|
+| key stamp | `key`, `key_stamp`, `keystamped`, `keypress` | `key_ns=` or `time_ms=` (the key's own time), `state=pressed\|released`, `sym=` |
+| toggle | `toggle`, `anchor` | `anchor=`/`start=` ns, `dir=open\|close` |
+| segment | `segment`, `seg`, `retarget`, `anim`, `zoom` | `from= to= start= dur_ms=\|dur= curve=` |
+| transition | `transition`, `state` | state names, may carry a segment |
+| render begin | `render_begin`, `begin`, `frame` | `mon= t=\|predicted= e= serial=` |
+| render end | `render_post`, `post` | `mon= serial=` |
+| presented | `presented`, `present` | `mon= t=\|when=\|ts= [e=] [serial=]` |
+
+`post_windows`, `wake`, `pump`, `preblur`, `culled` and `fault` are counted as
+"not analysed"; unknown events and malformed lines are counted and skipped.
+Times in ms or us are recognised near the line's own timestamp. Curves:
+`easeOutQuint` (default, bezier 0.23,1,0.32,1), `qml` (0.3,0,0.15,1),
+`outCubic`, `linear`, `bezier:x1,y1,x2,y2`. Without segment lines, segments
+are inferred from toggles with the design's rules (open 1 -> 0 in 300 ms from
+the key; a toggle while opening reverses to 1 in 220 x (1 - e0) ms; while
+closing, to 0 in 300 x e0 ms).
+
+Options: `--hz` (default: from the log, else measured, else 59.951),
+`--threshold 0.95`, `--window-ms 1000`, `--delta-tol 0.10`,
+`--delta-floor 0.002`, `--per-key`, `--json`. Checks for scripts, exit 1 when
+violated: `--max-p95-ms MS`, `--max-ms MS`, `--max-interval N` (more than N
+animation intervals over 1.5 refreshes). T1's limits at 59.951 Hz:
+
+```sh
+python3 -I presented.py "$H/xdg/state/omaspaces/timing.log" --max-p95-ms 20.7 --max-ms 37.4 --max-interval 0
+```
+
+`--selftest` builds a synthetic 3-output log (one output skipping the first
+vblank after each key, a 50 ms double press, logged and inferred segments,
+ms-rounded key times, junk lines) and checks every number against the known
+answer.
+
+Status: written against design 11.1; when this was committed the plugin's
+`tlog` call sites did not exist yet, so the event names above are the
+design's. Re-check against the first real log.
+
+## framediff.py
+
+```
+python3 -I framediff.py [OPTIONS] VIDEO
+python3 -I framediff.py --selftest
+```
+
+ffmpeg decodes and computes, per region and per pair of consecutive frames
+(or each frame against one reference frame), on the luma plane: the mean and
+maximum absolute difference and the fraction of pixels above `--thresh`
+(default 4 levels). A pair "changed" when more than `--min-pixels` (default 0)
+pixels are above the threshold. Per region it prints changed/static pairs,
+the longest static run, the longest time without a change, and the time
+intervals in which the region changed.
+
+| Option | Meaning |
+|---|---|
+| `--region [NAME=]X,Y,W,H`, `-r` | region in video pixels, repeatable; default the whole frame (`full`); clipped to the frame |
+| `--against prev\|first\|last\|N` | compare with the previous frame (default) or with one fixed frame (index, negative from the end) |
+| `--thresh LEVELS`, `--min-pixels N` | what counts as a change |
+| `--from S`, `--to S` | analysis window in pts seconds |
+| `--expect NAME:static` | exit 1 if the region changed in the window |
+| `--expect NAME:live[:MS]` | exit 1 unless it changed in every pair (or at least every MS ms) |
+| `--expect NAME:changes=A[-B]` | exit 1 unless the number of changed pairs is A (or A..B) |
+| `--pairs`, `--tsv FILE\|-`, `--json` | per-pair table, file, or everything as JSON |
+
+A pair is reported at the time of its later frame. Recordings from `rec.sh`
+are variable frame rate (one frame per compositor frame with damage; `-D` for
+every refresh) with the compositor's timestamps. Static pixels compare
+exactly equal there; `--thresh 4` absorbs encoder noise next to moving
+content. Slow fades change by less than that per frame: use `--thresh 0`, or
+`--against last` to see when the picture reached its final state.
+
+```sh
+f=$H/out/card.mkv; $HS/rec.sh NESTED-2 2 "$f"
+python3 -I framediff.py "$f" -r card=200,200,800,500 -r wall=2250,100,250,250 \
+    --expect card:live --expect wall:static        # the --moving card of the layerclient example
+python3 -I framediff.py "$f" -r tiles=0,0,2560,1440 --against last --from 1.0   # ghosts after settling
+```
+
+Measured on a 2 s recording of NESTED-2 (2560x1440, 116 frames): two
+`--moving` layers changed in all 115 pairs, static regions had a maximum
+difference of 0; unmapping a static layer showed up as one event (2 pairs at
+threshold 4, the whole fade with `--thresh 0`). `--selftest` covers exact odd
+crops on yuv420p, a faint 12-level box, clipping, windows, the checks,
+`--against` and variable frame rate.
+
+## pages/video.html
+
+A local page (no network, fonts or scripts from elsewhere): a canvas redrawn
+on every `requestAnimationFrame` (6-digit counter and a bar crossing it once
+per 60 frames) next to a `<video>`. Query options: `src=URL` (required for the
+video), `layout=split|video|canvas`, `loop=1`, `muted=1`, `rate=1`,
+`fit=contain|cover|fill`, `log=1` (seconds between status lines, 0 = events
+only), `title=0` (1: counters in the window title, visible with
+`hctl.sh -j clients`), `bg=RRGGBB`.
+
+It logs to the console, which Chrome writes to stderr with
+`--enable-logging=stderr`:
+
+```
+OMASPACES-VIDEO t_ms=5047.4 raf=298 raf_fps=60.0 raf_maxgap_ms=17.2 vis=visible focus=1 v_time=4.936
+  v_frames=254 v_fps=60.0 v_maxgap_ms=17.2 v_presented=296 dropped=4 total=301 paused=0 ready=4
+OMASPACES-VIDEO-EVENT t_ms=... name=visibilitychange vis=hidden
+```
+
+`raf_*` and `v_*` cover the last period; `v_frames` counts
+`requestVideoFrameCallback` calls. Make the video with ffmpeg in the harness
+instance folder, never in the repository, and run the browser only inside the
+harness, through `run-client.sh`, with a profile (and home) under the instance
+folder, or the page opens in the live browser:
+
+```sh
+ffmpeg -f lavfi -i testsrc2=s=1280x720:r=60 -t 6 -c:v libvpx-vp9 -deadline realtime \
+       -cpu-used 8 -b:v 2M -pix_fmt yuv420p "$H/out/test.webm"
+CH=$H/out/chrome-home; mkdir -p "$CH" "$H/out/chrome-profile"
+$HS/run-client.sh chrome env HOME="$CH" XDG_CONFIG_HOME="$CH/.config" XDG_DATA_HOME="$CH/.local/share" \
+    XDG_CACHE_HOME="$CH/.cache" XDG_STATE_HOME="$CH/.local/state" \
+    /opt/google/chrome/google-chrome --user-data-dir="$H/out/chrome-profile" --ozone-platform=wayland \
+    --password-store=basic --no-first-run --no-default-browser-check --disable-sync \
+    --disable-background-networking --disable-component-update --disable-extensions --mute-audio \
+    --autoplay-policy=no-user-gesture-required --enable-logging=stderr --v=0 --new-window \
+    "file://$PWD/native/test/pages/video.html?src=file://$H/out/test.webm"
+grep -a OMASPACES-VIDEO "$H/logs/client-chrome.log" | tail -3
+```
+
+(`/opt/google/chrome/google-chrome` skips the `/usr/bin` wrapper, which reads
+the user's `chrome-flags.conf`.) Firefox (not tried here) needs the same
+isolation: `firefox -no-remote -profile "$H/out/firefox-profile" URL` with
+HOME under the instance folder. Measured in the harness with Chrome: canvas
+at 60 fps, the VP9 video at 47-60 fps (`v_fps`) with 4 of 301 frames dropped
+in the first 5 s; on a 2 s recording,
+the canvas regions changed in every pair, the video region in all but one, and
+the toolbar and letterbox stayed static.

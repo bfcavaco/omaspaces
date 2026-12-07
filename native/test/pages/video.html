@@ -1,0 +1,214 @@
+<!doctype html>
+<!--
+  Omaspaces native: liveness test page (design 11.1). Local only: no network,
+  no external fonts or scripts.
+
+  A canvas redraws on every requestAnimationFrame (frame counter plus a bar
+  that crosses the canvas once per second), next to a <video> whose source is
+  given in the query string. Recordings of this window show whether the page
+  and the video keep updating (framediff.py), and the page reports its own
+  view of it on the console.
+
+  Query options (all optional except src for the video):
+    src=URL        video to play, absolute or relative to this page
+                   (file:///.../harness-instance/out/test.webm)
+    layout=split   canvas left, video right (default); video: video full size
+                   with a small counter; canvas: no video
+    loop=1 muted=1 autoplay loops, muted (default 1 and 1)
+    rate=1         playbackRate
+    fit=contain    video object-fit (contain, cover, fill)
+    log=1          seconds between OMASPACES-VIDEO status lines on the
+                   console (0 = only events)
+    title=0        1: also put the counters in the window title (visible with
+                   hyprctl clients); changes the title once per log period
+    bg=101418      background colour (RRGGBB)
+
+  Console lines (Chrome writes them to stderr with --enable-logging=stderr):
+    OMASPACES-VIDEO t_ms=... raf=N raf_fps=F raf_maxgap_ms=G vis=visible
+      focus=1 v_time=S v_frames=N v_fps=F v_maxgap_ms=G dropped=N total=N
+      paused=0 ready=4
+    OMASPACES-VIDEO-EVENT t_ms=... name=visibilitychange|playing|pause|
+      waiting|stalled|error|ended|... [detail]
+  raf_* and v_* are measured over the last log period; v_frames counts
+  requestVideoFrameCallback calls (frames the browser presented).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>omaspaces video test</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; color: #e8e8e8;
+               font: 14px/1.3 monospace; }
+  #wrap { display: flex; width: 100%; height: 100%; }
+  #wrap.split > * { width: 50%; height: 100%; }
+  #wrap.video > canvas { position: absolute; left: 0; top: 0; width: 320px; height: 120px; z-index: 1; }
+  #wrap.video > video { width: 100%; height: 100%; }
+  #wrap.canvas > canvas { width: 100%; height: 100%; }
+  #wrap.canvas > video { display: none; }
+  canvas, video { display: block; }
+  video { background: #000; }
+  #info { position: absolute; left: 8px; bottom: 8px; z-index: 2; white-space: pre;
+          background: rgba(0, 0, 0, 0.65); padding: 6px 8px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas><video id="v" playsinline preload="auto"></video></div>
+<div id="info"></div>
+<script>
+"use strict";
+(function () {
+  const q = new URLSearchParams(location.search);
+  const opt = (k, d) => (q.has(k) ? q.get(k) : d);
+  const flag = (k, d) => !["0", "false", "no", "off"].includes(String(opt(k, d)).toLowerCase());
+  const num = (k, d) => { const x = parseFloat(opt(k, d)); return Number.isFinite(x) ? x : d; };
+
+  const layout = ["split", "video", "canvas"].includes(opt("layout", "split")) ? opt("layout", "split") : "split";
+  const logPeriod = Math.max(0, num("log", 1));
+  const useTitle = flag("title", "0");
+  const bgOpt = opt("bg", "101418");
+  const bg = /^[0-9a-fA-F]{6}$/.test(bgOpt) ? "#" + bgOpt : "#101418";
+  document.body.style.background = bg;
+
+  const wrap = document.getElementById("wrap");
+  const canvas = document.getElementById("c");
+  const video = document.getElementById("v");
+  const info = document.getElementById("info");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  wrap.className = layout;
+
+  const log = (line) => console.log(line);
+  const ev = (name, detail) => {
+    log(`OMASPACES-VIDEO-EVENT t_ms=${performance.now().toFixed(1)} name=${name}` + (detail ? " " + detail : ""));
+  };
+
+  // ------------------------------------------------------------ video
+  let srcText = "(none)";
+  const src = opt("src", "");
+  if (layout !== "canvas" && src) {
+    try {
+      const url = new URL(src, location.href);
+      srcText = url.href;
+      video.muted = flag("muted", "1");
+      video.loop = flag("loop", "1");
+      video.autoplay = true;
+      video.style.objectFit = ["contain", "cover", "fill"].includes(opt("fit", "contain")) ? opt("fit", "contain") : "contain";
+      video.src = url.href;
+      video.playbackRate = num("rate", 1);
+      const p = video.play();
+      if (p && p.catch) p.catch((e) => ev("play-rejected", "error=" + JSON.stringify(String(e))));
+    } catch (e) {
+      srcText = "bad src: " + String(e);
+      ev("bad-src", "error=" + JSON.stringify(String(e)));
+    }
+  }
+  for (const name of ["loadedmetadata", "playing", "pause", "waiting", "stalled", "ended", "seeked", "emptied"]) {
+    video.addEventListener(name, () => ev(name, `v_time=${video.currentTime.toFixed(3)}`));
+  }
+  video.addEventListener("error", () => {
+    const e = video.error;
+    ev("error", e ? `code=${e.code} message=${JSON.stringify(e.message || "")}` : "");
+  });
+
+  let vFrames = 0, vPeriodFrames = 0, vLast = null, vMaxGap = 0, vPresented = 0;
+  const rvfc = typeof video.requestVideoFrameCallback === "function";
+  if (rvfc) {
+    const onVideoFrame = (now, meta) => {
+      vFrames++;
+      vPeriodFrames++;
+      if (vLast !== null) vMaxGap = Math.max(vMaxGap, now - vLast);
+      vLast = now;
+      if (meta && typeof meta.presentedFrames === "number") vPresented = meta.presentedFrames;
+      video.requestVideoFrameCallback(onVideoFrame);
+    };
+    video.requestVideoFrameCallback(onVideoFrame);
+  }
+
+  // ------------------------------------------------------------ canvas
+  let w = 0, h = 0;
+  const resize = () => {
+    const r = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    w = Math.max(1, Math.round(r.width * dpr));
+    h = Math.max(1, Math.round(r.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  };
+  window.addEventListener("resize", resize);
+  resize();
+
+  let raf = 0, periodRaf = 0, rafLast = null, rafMaxGap = 0, rafMaxGapAll = 0;
+  const draw = (ts) => {
+    raf++;
+    periodRaf++;
+    if (rafLast !== null) {
+      const gap = ts - rafLast;
+      rafMaxGap = Math.max(rafMaxGap, gap);
+      rafMaxGapAll = Math.max(rafMaxGapAll, gap);
+    }
+    rafLast = ts;
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+    // A bar crossing the canvas once per 60 frames: every frame differs.
+    const bw = Math.max(8, Math.round(w / 64));
+    const x = Math.round(((raf % 60) / 60) * (w - bw));
+    ctx.fillStyle = "#e0a030";
+    ctx.fillRect(x, 0, bw, h);
+    const fs = Math.max(12, Math.min(Math.round(h / 4), Math.round(w / 7)));
+    ctx.font = `bold ${fs}px monospace`;
+    ctx.textBaseline = "top";
+    ctx.fillStyle = "#f0f0f0";
+    ctx.fillText(String(raf).padStart(6, "0"), Math.round(fs * 0.3), Math.round(fs * 0.3));
+    requestAnimationFrame(draw);
+  };
+  requestAnimationFrame(draw);
+
+  // ------------------------------------------------------------ reports
+  document.addEventListener("visibilitychange", () => ev("visibilitychange", "vis=" + document.visibilityState));
+  window.addEventListener("focus", () => ev("focus"));
+  window.addEventListener("blur", () => ev("blur"));
+
+  let lastReport = performance.now();
+  const report = () => {
+    const now = performance.now();
+    const dt = Math.max(1e-3, (now - lastReport) / 1000);
+    lastReport = now;
+    const q2 = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+    const fields = {
+      t_ms: now.toFixed(1),
+      raf,
+      raf_fps: (periodRaf / dt).toFixed(1),
+      raf_maxgap_ms: rafMaxGap.toFixed(1),
+      vis: document.visibilityState,
+      focus: document.hasFocus() ? 1 : 0,
+      v_time: video.currentTime.toFixed(3),
+      v_frames: rvfc ? vFrames : "na",
+      v_fps: rvfc ? (vPeriodFrames / dt).toFixed(1) : "na",
+      v_maxgap_ms: rvfc ? vMaxGap.toFixed(1) : "na",
+      v_presented: rvfc ? vPresented : "na",
+      dropped: q2 ? q2.droppedVideoFrames : "na",
+      total: q2 ? q2.totalVideoFrames : "na",
+      paused: video.paused ? 1 : 0,
+      ready: video.readyState,
+    };
+    const line = "OMASPACES-VIDEO " + Object.entries(fields).map(([k, v]) => `${k}=${v}`).join(" ");
+    if (logPeriod > 0) log(line);
+    info.textContent =
+      `raf ${raf}  ${fields.raf_fps} fps  max gap ${fields.raf_maxgap_ms} ms (all ${rafMaxGapAll.toFixed(1)})  ${fields.vis}\n` +
+      `video ${fields.v_time} s  frames ${fields.v_frames}  ${fields.v_fps} fps  max gap ${fields.v_maxgap_ms} ms  ` +
+      `dropped ${fields.dropped}/${fields.total}  ${video.paused ? "paused" : "playing"}\n` +
+      `src ${srcText}`;
+    if (useTitle) document.title = `video raf=${raf} vf=${fields.v_frames} ${fields.vis}`;
+    periodRaf = 0;
+    vPeriodFrames = 0;
+    rafMaxGap = 0;
+    vMaxGap = 0;
+  };
+  setInterval(report, (logPeriod > 0 ? logPeriod : 1) * 1000);
+  ev("start", `layout=${layout} rvfc=${rvfc ? 1 : 0} src=${JSON.stringify(srcText)}`);
+})();
+</script>
+</body>
+</html>
