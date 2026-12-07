@@ -738,6 +738,28 @@ Item {
     onTriggered: root.rebuild()
   }
 
+  // Hyprland's answer to refreshToplevels(), for each window whose details
+  // changed. A resize sends no event, so until then the tiles use the size and
+  // place last read, and the pictures came out squashed or stretched. Rebuilt
+  // as soon as it lands rather than when the timer above comes round, which
+  // during the opening was often mid-zoom; and while it prepares, a window
+  // made again gets its own prepareMs to bring its picture.
+  Instantiator {
+    model: Hyprland.toplevels
+    delegate: Connections {
+      required property var modelData
+      target: modelData
+      function onLastIpcObjectChanged() {
+        if (!root.open) return
+        if (root.preparing) {
+          root.prepareTimedOut = false
+          prepareTimer.restart()
+        }
+        Qt.callLater(root.rebuild)
+      }
+    }
+  }
+
   // Keep the pictures right if windows come, go or move while it is up.
   Connections {
     target: Hyprland
@@ -1630,11 +1652,15 @@ Item {
               }
 
               // Growing: the full-size wallpaper over the thumbnail one.
+              // Live: a frozen copy is taken once, so a tile that grew before
+              // (the one that shrank on opening grows again on closing) drew
+              // nothing, and the blurred thumbnail showed through. A still
+              // wallpaper is not drawn again, so it costs nothing.
               ShaderEffectSource {
                 anchors.fill: parent
                 visible: tile.big && fullWallpaper.status === Image.Ready
                 sourceItem: visible ? fullWallpaper : null
-                live: false
+                live: true
                 smooth: true
               }
 
