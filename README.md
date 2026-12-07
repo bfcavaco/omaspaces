@@ -12,8 +12,10 @@ Press <kbd>Alt</kbd>+<kbd>↑</kbd> and every monitor shows live previews of its
 - **Opens with a zoom**: the workspace you are on starts at full screen and shrinks into its tile,
   uncovering the others. Leaving, the chosen tile grows back to fill the screen. Nothing flashes in
   between: the overview waits for the window pictures before it shows.
-- **Switch**: arrows move the selection across all monitors, <kbd>Home</kbd>/<kbd>End</kbd> jump to the
-  first or last tile, <kbd>Enter</kbd> or a click switches, <kbd>Esc</kbd> or <kbd>Alt</kbd>+<kbd>↑</kbd> closes.
+- **Switch**: arrows move the selection across all monitors, <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> jump to
+  the monitor beside, <kbd>Home</kbd>/<kbd>End</kbd> to the first or last tile, <kbd>Enter</kbd> or a click
+  switches, <kbd>Esc</kbd> or <kbd>Alt</kbd>+<kbd>↑</kbd> closes. Only the monitor with the selection is in
+  colour; the others turn grey.
 - **Reorder**: drag a tile onto another tile of the same monitor, or press <kbd>Shift</kbd>+arrows. The two
   workspaces swap their windows, so the workspace moves to that place.
 - **Remove**: <kbd>Delete</kbd> removes the selected workspace. Its windows join the one before it, and the

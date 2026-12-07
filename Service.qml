@@ -986,6 +986,21 @@ Item {
   }
 
   // Home/End: the first or last workspace of the monitor the selection is on.
+  // The selection goes to the physical monitor on the left (-1) or right (1),
+  // onto the workspace that monitor shows; no wrapping.
+  function monitorStep(d) {
+    if (!root.open) return
+    var at = root.monitorOrder.indexOf(root.selMonitor)
+    var next = root.monitorOrder[at + d]
+    var list = next !== undefined ? (root.boards[next] || []) : []
+    if (list.length === 0) return
+    var index = 0
+    for (var i = 0; i < list.length; i++) if (list[i].active) index = i
+    root.selMonitor = next
+    root.selIndex = index
+    root.selShown = true
+  }
+
   // Pressed again when already there, they go on to the neighbouring monitor,
   // left to right, without wrapping: End to the next one's first workspace,
   // Home to the previous one's last.
@@ -1161,6 +1176,11 @@ Item {
           var key = Util.readingKey(event)
           if (event.key === Qt.Key_Escape) { root.hide(); event.accepted = true }
           else if (event.key === Qt.Key_Up && (event.modifiers & Qt.AltModifier)) { root.hide(); event.accepted = true }
+          // Alt + left/right: to the monitor beside, on the workspace it shows.
+          else if ((event.modifiers & Qt.AltModifier) && (key === Qt.Key_Left || key === Qt.Key_Right)) {
+            root.monitorStep(key === Qt.Key_Left ? -1 : 1)
+            event.accepted = true
+          }
           else if (event.modifiers & Qt.ShiftModifier && (key === Qt.Key_Left || key === Qt.Key_Right
                    || event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
             if (key === Qt.Key_Left) root.shift(-1, 0)
@@ -1229,6 +1249,11 @@ Item {
             // Opening: the workspace this monitor shows starts at full screen
             // (enterP 1) and shrinks into its place, the others come in.
             readonly property bool isOrigin: (root.preparing || root.revealing) && isActive
+            // The monitor with the selection is in colour, the others in grey;
+            // a tile growing to full screen (or shrinking from it) keeps its colour
+            // until it is in place.
+            property real saturation: root.selMonitor === win.screenName || root.entering || isOrigin ? 0 : -1
+            Behavior on saturation { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
             // Drawn at full size, for a sharp picture.
             readonly property bool big: isTarget || isOrigin
             property real enterP: isTarget || (isOrigin && !root.revealGo) ? 1 : 0
@@ -1330,6 +1355,8 @@ Item {
               layer.enabled: !tile.big
               layer.smooth: true
               layer.effect: MultiEffect {
+                // Only the monitor with the selection is in colour.
+                saturation: tile.saturation
                 maskEnabled: true
                 maskSource: pictureMask
                 maskThresholdMin: 0.5
