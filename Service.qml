@@ -1395,22 +1395,6 @@ Item {
                 Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
               }
 
-              // The desktop widgets, where they sit on this screen.
-              Image {
-                readonly property var shot: root.widgetShots[win.screenName] || null
-                visible: !!shot && status === Image.Ready
-                x: shot ? shot.x * win.thumbScale : 0
-                y: shot ? shot.y * win.thumbScaleY : 0
-                width: shot ? shot.w * win.thumbScale : 0
-                height: shot ? shot.h * win.thumbScaleY : 0
-                source: shot ? shot.url : ""
-                // A newer picture replaces it without a gap.
-                retainWhileLoading: true
-                asynchronous: true
-                smooth: true
-                mipmap: true
-              }
-
               // Just moved: the photo of what this place showed, until the
               // rebuilt tile's windows are captured again.
               Image {
@@ -1439,6 +1423,24 @@ Item {
                 sourceItem: visible ? fullWallpaper : null
                 live: false
                 smooth: true
+              }
+
+              // The desktop widgets, where they sit on this screen: over the
+              // wallpaper (the full-size one too), under the windows.
+              Image {
+                readonly property var shot: root.widgetShots[win.screenName] || null
+                // Loading a newer picture it still paints the last one.
+                visible: !!shot && (status === Image.Ready || (status === Image.Loading && implicitWidth > 0))
+                x: shot ? shot.x * win.thumbScale : 0
+                y: shot ? shot.y * win.thumbScaleY : 0
+                width: shot ? shot.w * win.thumbScale : 0
+                height: shot ? shot.h * win.thumbScaleY : 0
+                source: shot ? shot.url : ""
+                // A newer picture replaces it without a gap.
+                retainWhileLoading: true
+                asynchronous: true
+                smooth: true
+                mipmap: true
               }
 
               Repeater {
