@@ -95,6 +95,9 @@ Item {
   property bool revealing: false
   property bool revealGo: false
   property int waitingCaptures: 0
+  // Off while an opening prepares: switched before the state it guards, so a
+  // kept tile jumps to where the opening starts instead of animating there.
+  property bool tileAnim: true
   readonly property int prepareMs: 150
   readonly property int revealMs: 300
   onWaitingCapturesChanged: if (preparing && waitingCaptures <= 0) Qt.callLater(startReveal)
@@ -535,10 +538,11 @@ Item {
     resetTimer.stop()
     root.entering = false
     root.waitingCaptures = 0
+    root.tileAnim = false
     root.revealGo = false
     root.revealing = false
     root.preparing = Style.duration(root.revealMs) > 0
-    root.boards = ({})
+    // build() keeps the tiles of the last opening that did not change.
     build()
     var list = root.boards[root.focusedMonitorName] || []
     root.selMonitor = root.focusedMonitorName
@@ -565,8 +569,10 @@ Item {
   function startReveal() {
     if (!root.preparing || !root.open) return
     prepareTimer.stop()
-    root.preparing = false
+    root.tileAnim = true
+    // revealing first: the tile at full screen stays the origin throughout.
     root.revealing = true
+    root.preparing = false
     // One frame at full screen first, then shrink.
     revealGoTimer.restart()
   }
@@ -589,6 +595,7 @@ Item {
     root.preparing = false
     root.revealing = false
     root.revealGo = false
+    root.tileAnim = true
   }
 
   // Pictures that never come (a window that does not draw) do not hold the
@@ -1118,7 +1125,6 @@ Item {
       root.entering = false
       root.endReveal()
       root.targets = ({})
-      root.boards = ({})
     }
   }
 
@@ -1187,7 +1193,8 @@ Item {
       readonly property real screenHeight: modelData ? modelData.height : 0
       readonly property bool hasKeyboard: root.open && screenName === root.focusedMonitorName
 
-      readonly property var board: root.mapped ? (root.boards[screenName] || []) : []
+      // Kept while hidden: opening reuses the tiles instead of making them again.
+      readonly property var board: root.boards[screenName] || []
       readonly property var grid: root.layoutFor(Math.max(1, board.length), screenWidth, screenHeight)
       // Where the pointer last was in this window (window coordinates; they
       // don't move when a tile zooms), for this opening.
@@ -1345,7 +1352,9 @@ Item {
             // back (OutBack) gives the spring; measured, it reaches the zoom in
             // ~50 ms and settles at 130 ms. A SpringAnimation kept wobbling for
             // ~450 ms, which read as a slow system. Off when animations are off.
-            readonly property bool zoomed: highlighted && !root.entering && !isOrigin
+            // Not the active workspace: its green frame marks it, and opening it
+            // jumped up just after shrinking into place.
+            readonly property bool zoomed: highlighted && !isActive && !root.entering && !isOrigin
             // Leaving: this monitor's target grows to fill the screen (enterP
             // 0 -> 1), everything else on it fades out.
             readonly property bool isTarget: root.entering && !!ws && root.targets[win.screenName] === ws.id
@@ -1356,11 +1365,14 @@ Item {
             // a tile growing to full screen (or shrinking from it) keeps its colour
             // until it is in place.
             property real saturation: root.selMonitor === win.screenName || root.entering || isOrigin ? 0 : -1
-            Behavior on saturation { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+            Behavior on saturation { enabled: root.tileAnim; NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
             // Drawn at full size, for a sharp picture.
             readonly property bool big: isTarget || isOrigin
             property real enterP: isTarget || (isOrigin && !root.revealGo) ? 1 : 0
             Behavior on enterP {
+              // Tiles are kept from the last opening: preparing, the one at full
+              // screen must start there, not grow to it.
+              enabled: root.tileAnim
               // Opening: a gentler start than the way out, so the first frames
               // show it leaving the full screen instead of jumping from it.
               NumberAnimation {
@@ -1706,7 +1718,9 @@ Item {
                       id: shot
                       anchors.fill: parent
                       smooth: true
-                      captureSource: root.mapped ? thumb.waylandToplevel : null
+                      captureSource: thumb.waylandToplevel
+                      // Hidden, it keeps the last picture: opening has it at
+                      // once instead of waiting for a new one.
                       live: root.open
                       paintCursor: false
                     }
