@@ -645,8 +645,15 @@ Item {
   function commit() {
     if (!root.open) return
     var ws = selectedWorkspace()
+    var monitorName = root.selMonitor
     hide(ws ? ws.id : 0)
     if (!ws) return
+    // The pointer goes along to the monitor chosen, to its centre.
+    if (monitorName !== root.focusedMonitorName) {
+      var screen = root.screenFor(monitorName)
+      if (screen) Hyprland.dispatch("hl.dsp.cursor.move({ x = " + Math.round(screen.x + screen.width / 2)
+        + ", y = " + Math.round(screen.y + screen.height / 2) + " })")
+    }
     // Switching while the layer still holds the keyboard loses: when it lets
     // go, Hyprland gives focus back to the previous window and with it that
     // window's workspace. So switch once the keyboard is released, and again
