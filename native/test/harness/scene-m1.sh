@@ -73,13 +73,16 @@ run wall1 "$TOOLS_BIN/sceneclient" wallpaper NESTED-1 "$WP/wp-11.bgra" 2560 1440
 run wall2 "$TOOLS_BIN/sceneclient" wallpaper NESTED-2 "$WP/wp-21.bgra" 2560 1440
 run bg3 "$TOOLS/layerclient" --layer background --output NESTED-3 --moving --color 2a5a4a --namespace scene-livebg
 run card1 "$TOOLS/layerclient" --layer bottom --output NESTED-1 --box 1700,120,700,400 --moving --color e0af68 --namespace scene-card
-run foot foot --app-id=harness-foot -o colors-dark.alpha=0.6
+# The terminals run "cat", never a shell: a test's keys must not reach a shell (Up and Return
+# would recall and run commands from the user's history).
+QUIET=(sh -c 'printf "%s\n" "$0"; exec cat > /dev/null')
+run foot foot --app-id=harness-foot -o colors-dark.alpha=0.6 "${QUIET[@]}" harness-foot
 sleep 0.4
-run float foot --app-id=harness-float
+run float foot --app-id=harness-float "${QUIET[@]}" harness-float
 run popsub "$TOOLS_BIN/sceneclient" popsub
 run hidden "$TOOLS/conflog" --app-id harness-hidden --log "$LOGS/conflog-hidden.log" --no-frame-log
 run mpv mpv --no-config --wayland-app-id=harness-mpv --no-audio --loop-file=inf --hwdec=no 'av://lavfi:testsrc2=size=1280x720:rate=60'
-run full foot --app-id=harness-full
+run full foot --app-id=harness-full "${QUIET[@]}" harness-full
 
 n=0
 for _ in $(seq 100); do

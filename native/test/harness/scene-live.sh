@@ -134,17 +134,22 @@ done
 
 # 6. Windows with fixed rules (live.lua), then the browser windows one at a time, each moved to
 #    its workspace by address as soon as it maps (a browser's windows all share a class).
-run term11 foot --app-id=live-term-11
+#    The terminals never run a shell: the tests type into focused windows, and keys such as Up
+#    and Return in a shell would recall and run commands from the user's history. They run
+#    "cat" (it reads the keys and drops them) or, on 11, a counter that changes every 10 ms.
+QUIET=(sh -c 'printf "%s\n" "$0"; exec cat > /dev/null')
+COUNTER=(sh -c 'i=0; while :; do printf "\r%010d" "$i"; i=$((i + 1)); sleep 0.01; done')
+run term11 foot --app-id=live-term-11 "${COUNTER[@]}"
 if (( mpv )); then
   run mpv12 mpv --no-config --wayland-app-id=live-mpv-12 --no-audio --loop-file=inf --hwdec=no --fs \
     --input-ipc-server="$OUT/mpv12.sock" 'av://lavfi:testsrc2=size=1280x720:rate=60'
 else
-  run mpv12 foot --app-id=live-mpv-12
+  run mpv12 foot --app-id=live-mpv-12 "${QUIET[@]}" live-mpv-12
 fi
-run float23 foot --app-id=live-float-23
-run full25 foot --app-id=live-full-25
+run float23 foot --app-id=live-float-23 "${QUIET[@]}" live-float-23
+run full25 foot --app-id=live-full-25 "${QUIET[@]}" live-full-25
 run conflog32 "$TOOLS/conflog" --app-id live-conflog-32 --log "$LOGS/conflog-32.log" --no-frame-log
-run min foot --app-id=live-min
+run min foot --app-id=live-min "${QUIET[@]}" live-min
 wait_clients 6
 
 addresses() { hctl -j clients | python3 -c 'import json,sys
@@ -183,7 +188,7 @@ if (( browser )); then
     chrome "$ws" "app$ws" "--app=$P/app.html?name=App%20$ws&hue=$hue&tag=a$ws"
   done
 else
-  for ws in 13 22 24 26 33 34 35 36; do run "web$ws" foot --app-id="live-web-$ws"; done
+  for ws in 13 22 24 26 33 34 35 36; do run "web$ws" foot --app-id="live-web-$ws" "${QUIET[@]}" "live-web-$ws"; done
   wait_clients 14
 fi
 

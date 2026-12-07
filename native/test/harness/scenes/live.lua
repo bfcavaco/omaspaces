@@ -140,7 +140,9 @@ if hl.plugin.hyprbars then
     },
   })
   hl.window_rule({ name = "live-titlebar-tag", match = { class = ".*" }, tag = "+omarchy-titlebar" })
-  hl.plugin.hyprbars.add_button({ bg_color = "rgba(00000000)", fg_color = "rgb(c0caf5)", size = 20, icon = "x", shape = "close", action = "true" })
+  -- The close button only logs (to the stand-ins' log), so a test sees a click that reached it.
+  hl.plugin.hyprbars.add_button({ bg_color = "rgba(00000000)", fg_color = "rgb(c0caf5)", size = 20, icon = "x", shape = "close",
+    action = "echo titlebar-close >> " .. os.getenv("HARNESS_DIR") .. "/state/standins.log" })
 end
 
 -- CTRL + ALT + 2 (standins.lua) switches NESTED-3, the focused monitor, to its second workspace.

@@ -38,8 +38,10 @@
 //                                              whole surface, the protocol default)
 //   SIGUSR1 unmaps (destroys) the layer surface, the next SIGUSR1 maps it again.
 //   SIGINT/SIGTERM exit cleanly. Exit status 0, 1 on errors, 2 usage, 3 refused.
-//   Log events: guard, map, configure, closed, unmap, frame (--log-frames), ws (the active
-//   workspace of --output after a Socket2 event), slide_start, slide_end, signal, timeout, exit.
+//   Log events: guard, map, configure, closed, unmap, frame (--log-frames), s2 (a workspace or
+//   monitor event arrived), ws (the active workspace of --output, asked after that event),
+//   slide_start, slide_end, signal, timeout, exit. The slide's clock starts at the event's
+//   arrival.
 #include "common.h"
 
 #include <errno.h>
@@ -377,7 +379,9 @@ static int query_active_ws(void) {
     return id;
 }
 
-static void ws_sync(const char* event) {
+// rx_ns: when the event that set this off arrived (0: now). The slide's clock starts there, as
+// a client that animates from the event would, so the Socket1 query below costs it no time.
+static void ws_sync(const char* event, uint64_t rx_ns) {
     int id = query_active_ws();
     if (id < 0)
         return;
@@ -394,7 +398,7 @@ static void ws_sync(const char* event) {
     }
     ws_from      = target;
     ws_to        = id;
-    slide_t0     = now_ns();
+    slide_t0     = rx_ns ? rx_ns : now_ns();
     slide_frames = 0;
     sliding      = true;
     logln("slide_start", "from=%d to=%d dir=%d ms=%d", ws_from, ws_to, ws_to > ws_from ? 1 : -1, opt_slide_ms);
@@ -403,7 +407,8 @@ static void ws_sync(const char* event) {
 
 // Reads the Socket2 events; any workspace or monitor event makes us look again.
 static int s2_read(void) {
-    ssize_t r = read(s2_fd, s2_buf + s2_len, sizeof s2_buf - 1 - s2_len);
+    const uint64_t rx = now_ns();
+    ssize_t        r  = read(s2_fd, s2_buf + s2_len, sizeof s2_buf - 1 - s2_len);
     if (r < 0 && (errno == EAGAIN || errno == EINTR))
         return 0;
     if (r <= 0)
@@ -424,8 +429,10 @@ static int s2_read(void) {
     memmove(s2_buf, line, s2_len + 1);
     if (s2_len >= sizeof s2_buf - 2)  // a line longer than the buffer: drop it
         s2_len = 0;
-    if (*first)
-        ws_sync(first);
+    if (*first) {
+        logln("s2", "event=%s rx_ns=%llu", first, (unsigned long long)rx);
+        ws_sync(first, rx);
+    }
     return 0;
 }
 
