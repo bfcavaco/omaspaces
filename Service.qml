@@ -88,19 +88,50 @@ Item {
   property bool mapped: false
   // Opening: first the surfaces map fully transparent (so Hyprland blurs
   // nothing yet: ignore_alpha in the layer rule) while each monitor's active
-  // workspace gets its window pictures (preparing, at most prepareMs); then
+  // workspace gets its window pictures (preparing, at most prepareMs, and
+  // Omasense's snapshot, at most widgetsWaitMs: see below); then
   // that tile, drawn at full screen size so it matches the real desktop,
   // shrinks into its place while the rest comes in (revealing, revealMs).
   property bool preparing: false
   property bool revealing: false
   property bool revealGo: false
+  // Window pictures still on their way (opening).
   property int waitingCaptures: 0
   // Off while an opening prepares: switched before the state it guards, so a
   // kept tile jumps to where the opening starts instead of animating there.
   property bool tileAnim: true
   readonly property int prepareMs: 150
   readonly property int revealMs: 300
-  onWaitingCapturesChanged: if (preparing && waitingCaptures <= 0) Qt.callLater(startReveal)
+  // Omasense's snapshot, asked for on opening, holds up the whole shell for
+  // ~150 ms while it saves its pictures (PNGs encoded on the GUI thread, which
+  // every plugin shares). Landing in the zoom it froze it for several frames,
+  // so the zoom waits for it (at most widgetsWaitMs), and for the new picture.
+  readonly property int widgetsWaitMs: 400
+  property bool waitingWidgets: false
+  property int loadingWidgets: 0
+  property bool widgetsTimedOut: false
+  property bool prepareTimedOut: false
+  onWaitingCapturesChanged: Qt.callLater(maybeReveal)
+  onWaitingWidgetsChanged: Qt.callLater(maybeReveal)
+  onLoadingWidgetsChanged: Qt.callLater(maybeReveal)
+  // At least two frames drawn unseen first: textures, layers and mipmaps are
+  // made then, not in the first frames of the zoom, which dropped frames.
+  property int prepareFrames: 0
+  FrameAnimation {
+    running: root.preparing && root.open
+    onTriggered: { root.prepareFrames++; root.maybeReveal() }
+  }
+  function maybeReveal() {
+    if (!root.preparing || !root.open || root.prepareFrames < 2) return
+    if ((root.waitingWidgets || root.loadingWidgets > 0) && !root.widgetsTimedOut) return
+    if (root.waitingCaptures > 0 && !root.prepareTimedOut) return
+    root.startReveal()
+  }
+  Timer {
+    id: widgetsWaitTimer
+    interval: root.widgetsWaitMs
+    onTriggered: { root.widgetsTimedOut = true; root.maybeReveal() }
+  }
   // What the scrim and the grid follow.
   readonly property bool visibleUp: (open && !preparing) || entering
   // While leaving: which workspace each monitor ends up on, whose tile grows.
@@ -181,18 +212,40 @@ Item {
   // Omasense's frosted glass: on unless its settings turn blur off. The
   // look of Hyprland's decoration:blur, read at load.
   property bool widgetsBlur: true
+  // decoration:blur:enabled: Hyprland blurs behind see-through windows too.
+  property bool hyprBlur: true
   property real glassRadius: 192
   property real glassBrightness: 0.75
   property real glassSaturation: 0.0
   // Hyprland draws each window's border (and rounds it) outside the window;
   // the window pictures don't have it, so the tiles draw it, read at load.
   property int borderSize: 2
+  // Omarchy's titlebars (hyprbars, on floating windows): Hyprland draws them
+  // above the window, inside its border, read at load.
+  property bool barsEnabled: false
+  property int barHeight: 30
+  property color barColor: "#24283b"
+  property color barText: "#a9b1d6"
+  function argb(n) { return "#" + ("00000000" + (Number(n) >>> 0).toString(16)).slice(-8) }
+  // Floating windows get a titlebar unless Omarchy's rules take it away
+  // (default/hypr/workspace-modes.lua): browsers that draw their own header
+  // (o.self_framed_apps), picture in picture and two overlays.
+  function hasTitlebar(ipc, appId) {
+    if (!root.barsEnabled || !ipc.floating || ipc.fullscreen) return false
+    var tags = (ipc.tags || []).map(String)
+    if (!tags.some(function(t) { return t.indexOf("omarchy-titlebar") === 0 })) return false
+    if (tags.some(function(t) { return t.indexOf("pip") === 0 })) return false
+    if (/^((google-)?[cC]hrom(e|ium)|[bB]rave-(browser|origin)|[mM]icrosoft-edge|Vivaldi-stable|helium)$/.test(appId)) return false
+    if (/^WebcamOverlay-(small|medium|large)$/.test(appId)) return false
+    if (appId === "Hermes" && String(ipc.title) === "Hermes HUD") return false
+    return true
+  }
   property real windowRounding: 6
   property color activeBorder: "#ff5e5ce6"
   property color inactiveBorder: "#aa595959"
   Process {
     running: true
-    command: ["sh", "-c", "for o in general:border_size decoration:rounding general:col.active_border general:col.inactive_border; do hyprctl -j getoption $o; echo; done"]
+    command: ["sh", "-c", "for o in general:border_size decoration:rounding general:col.active_border general:col.inactive_border plugin:hyprbars:enabled plugin:hyprbars:bar_height plugin:hyprbars:bar_color plugin:hyprbars:col.text; do hyprctl -j getoption $o; echo; done"]
     stdout: StdioCollector {
       onStreamFinished: {
         var objs = String(text).match(/\{[^}]*\}/g) || []
@@ -204,6 +257,10 @@ Item {
             else if (o.option === "decoration:rounding") root.windowRounding = o.int
             else if (o.option === "general:col.active_border" && first.length === 8) root.activeBorder = "#" + first
             else if (o.option === "general:col.inactive_border" && first.length === 8) root.inactiveBorder = "#" + first
+            else if (o.option === "plugin:hyprbars:enabled") root.barsEnabled = !!o.bool || o.int === 1
+            else if (o.option === "plugin:hyprbars:bar_height") root.barHeight = o.int
+            else if (o.option === "plugin:hyprbars:bar_color") root.barColor = root.argb(o.int)
+            else if (o.option === "plugin:hyprbars:col.text") root.barText = root.argb(o.int)
           } catch (e) {}
         }
       }
@@ -253,7 +310,7 @@ Item {
         if (v.size > 0 && v.passes > 0) root.glassRadius = v.size * Math.pow(2, v.passes)
         if (v.brightness > 0) root.glassBrightness = v.brightness
         if (v.vibrancy !== undefined) root.glassSaturation = v.vibrancy
-        if (v.enabled === 0) root.widgetsBlur = false
+        if (v.enabled === 0) { root.widgetsBlur = false; root.hyprBlur = false }
       }
     }
   }
@@ -265,11 +322,16 @@ Item {
     id: widgetsView
     path: root.widgetsSnapshotFile
     printErrors: false
+    property bool once: false
     onLoaded: {
       var shots = ({})
       try {
         var data = JSON.parse(String(text() || "{}")) || {}
-        root.widgetsStamp = Number(data.stamp) || 0
+        var stamp = Number(data.stamp) || 0
+        // Read again and again while waiting: only a new one changes anything.
+        if (once && stamp === root.widgetsStamp) return
+        once = true
+        root.widgetsStamp = stamp
         var panels = data.shown ? (data.panels || {}) : {}
         for (var name in panels) {
           var p = panels[name]
@@ -278,6 +340,7 @@ Item {
         }
       } catch (e) {}
       root.widgetShots = shots
+      if (root.widgetsStamp !== widgetsPoll.asked) root.waitingWidgets = false
     }
     onLoadFailed: root.widgetShots = ({})
   }
@@ -285,18 +348,19 @@ Item {
   Process {
     id: widgetsSnapshot
     command: ["omarchy-shell", "bfcavaco.omasense", "snapshot"]
-    onStarted: { widgetsPoll.asked = root.widgetsStamp; widgetsPoll.tries = 0 }
-    onExited: widgetsPoll.restart()
+    onStarted: { widgetsPoll.asked = root.widgetsStamp; widgetsPoll.tries = 0; widgetsPoll.restart() }
+    // No Omasense: nothing to wait for.
+    onExited: (code) => { if (code !== 0) root.waitingWidgets = false }
   }
   Timer {
     id: widgetsPoll
     property real asked: 0
     property int tries: 0
-    interval: 60
+    interval: 20
     repeat: true
     onTriggered: {
+      if (root.widgetsStamp !== asked || ++tries >= 30) { stop(); root.waitingWidgets = false; return }
       widgetsView.reload()
-      if (root.widgetsStamp !== asked || ++tries >= 10) stop()
     }
   }
 
@@ -470,6 +534,7 @@ Item {
         fullscreen: !!ipc.fullscreen,
         // Omarchy's o.transparent_window(): 0.985 focused, 0.96 not.
         transparent: (ipc.tags || []).some(function(tag) { return String(tag).indexOf("transparent-window") === 0 }),
+        bar: hasTitlebar(ipc, String(ipc.class || appId)),
         icon: iconFor(appId)
       })
     }
@@ -534,11 +599,15 @@ Item {
     Hyprland.refreshToplevels()
     Hyprland.refreshWorkspaces()
     wallpaperProbe.running = true
+    // Already asked and not answered yet: that one is not waited for.
+    var askWidgets = !widgetsSnapshot.running
     widgetsSnapshot.running = true
     resetTimer.stop()
     root.entering = false
     root.waitingCaptures = 0
     root.tileAnim = false
+    root.prepareFrames = 0
+    root.prepareTimedOut = false
     root.revealGo = false
     root.revealing = false
     root.preparing = Style.duration(root.revealMs) > 0
@@ -561,36 +630,59 @@ Item {
     // refreshToplevels() answers asynchronously: rebuild once it has.
     rebuildTimer.restart()
     if (root.preparing) {
+      root.waitingWidgets = askWidgets
+      root.widgetsTimedOut = false
+      widgetsWaitTimer.restart()
       prepareTimer.restart()
-      if (root.waitingCaptures <= 0) Qt.callLater(startReveal)
     }
   }
 
   function startReveal() {
     if (!root.preparing || !root.open) return
     prepareTimer.stop()
+    widgetsWaitTimer.stop()
+    root.waitingWidgets = false
     root.tileAnim = true
     // revealing first: the tile at full screen stays the origin throughout.
+    root.revealFrames = 0
+    root.revealT = 0
     root.revealing = true
     root.preparing = false
-    // One frame at full screen first, then shrink.
-    revealGoTimer.restart()
   }
 
-  Timer {
-    id: revealGoTimer
-    interval: 34
+  // The shrink advances by frames, not by the clock: the first frames after
+  // the surfaces map can take 50-150 ms, and a timed animation jumped ahead
+  // over them. A slow frame now holds it for a moment instead. Two frames
+  // at full screen first, then shrink.
+  property int revealFrames: 0
+  property real revealT: 0
+  readonly property real revealP: 1 - revealEase(revealT)
+  FrameAnimation {
+    running: root.revealing
     onTriggered: {
-      if (!root.revealing) return
-      root.revealGo = true
-      revealEndTimer.interval = Style.duration(root.revealMs) + 20
-      revealEndTimer.restart()
+      if (!root.revealGo) {
+        if (++root.revealFrames >= 2) root.revealGo = true
+        return
+      }
+      root.revealT = Math.min(1, root.revealT + Math.min(frameTime, 1 / 50) / Math.max(0.001, Style.duration(root.revealMs) / 1000))
+      if (root.revealT >= 1) root.endReveal()
     }
+  }
+  // cubic-bezier(0.3, 0, 0.15, 1): a gentle start, so the first frames show
+  // the workspace leaving the full screen instead of jumping from it.
+  function revealEase(t) {
+    if (t <= 0) return 0
+    if (t >= 1) return 1
+    var lo = 0, hi = 1, u = t
+    for (var i = 0; i < 24; i++) {
+      u = (lo + hi) / 2
+      var x = 3 * (1 - u) * (1 - u) * u * 0.3 + 3 * (1 - u) * u * u * 0.15 + u * u * u
+      if (x < t) lo = u; else hi = u
+    }
+    return 3 * (1 - u) * u * u + u * u * u
   }
 
   function endReveal() {
-    revealEndTimer.stop()
-    revealGoTimer.stop()
     prepareTimer.stop()
     root.preparing = false
     root.revealing = false
@@ -603,13 +695,9 @@ Item {
   Timer {
     id: prepareTimer
     interval: root.prepareMs
-    onTriggered: root.startReveal()
+    onTriggered: { root.prepareTimedOut = true; root.maybeReveal() }
   }
 
-  Timer {
-    id: revealEndTimer
-    onTriggered: root.endReveal()
-  }
 
   function rebuild() {
     if (!root.open) return
@@ -1368,18 +1456,13 @@ Item {
             Behavior on saturation { enabled: root.tileAnim; NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
             // Drawn at full size, for a sharp picture.
             readonly property bool big: isTarget || isOrigin
-            property real enterP: isTarget || (isOrigin && !root.revealGo) ? 1 : 0
+            // Opening, the origin follows root.revealP frame by frame.
+            property real enterP: isTarget ? 1 : (isOrigin ? root.revealP : 0)
             Behavior on enterP {
               // Tiles are kept from the last opening: preparing, the one at full
               // screen must start there, not grow to it.
-              enabled: root.tileAnim
-              // Opening: a gentler start than the way out, so the first frames
-              // show it leaving the full screen instead of jumping from it.
-              NumberAnimation {
-                duration: Style.duration(tile.isTarget ? root.enterTileMs : root.revealMs)
-                easing.type: Easing.Bezier
-                easing.bezierCurve: tile.isTarget ? Style.easeOut : [0.3, 0.0, 0.15, 1.0, 1, 1]
-              }
+              enabled: root.tileAnim && !tile.isOrigin
+              NumberAnimation { duration: Style.duration(root.enterTileMs); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
             }
             // Opening, the others are already in place behind it: the shrinking
             // tile uncovers them.
@@ -1603,6 +1686,82 @@ Item {
                 asynchronous: true
                 smooth: true
                 mipmap: true
+                // Opening, the tile at full screen waits for the new one.
+                // (counted: what it added, as waiting may read false once the
+                // tile is being destroyed)
+                readonly property bool waiting: root.preparing && tile.isOrigin && status === Image.Loading
+                property bool counted: false
+                function count() { if (waiting !== counted) { counted = waiting; root.loadingWidgets += waiting ? 1 : -1 } }
+                onWaitingChanged: count()
+                Component.onCompleted: count()
+                Component.onDestruction: if (counted) root.loadingWidgets--
+              }
+
+              // Hyprland also blurs behind every window, which shows through
+              // where a window is see-through (a settings sidebar, a terminal):
+              // the wallpaper and the widgets blurred, cut to the windows. The
+              // window pictures don't have it, and the blur popped in as the
+              // real desktop took over.
+              Item {
+                id: windowsGlass
+                anchors.fill: parent
+                visible: root.hyprBlur && !!tile.ws && tile.ws.windows.length > 0
+                layer.enabled: visible
+                layer.smooth: true
+                layer.effect: MultiEffect {
+                  maskEnabled: true
+                  maskSource: windowsMask
+                  maskThresholdMin: 0.5
+                  maskSpreadAtMin: 1.0
+                }
+                MultiEffect {
+                  anchors.fill: parent
+                  source: thumbWallpaper
+                  autoPaddingEnabled: false
+                  blurEnabled: true
+                  blur: 1.0
+                  blurMax: 64
+                  blurMultiplier: Math.max(0, root.glassRadius * win.thumbScale / 64 - 1)
+                  saturation: root.glassSaturation
+                }
+                MultiEffect {
+                  visible: widgetsPicture.visible
+                  x: widgetsPicture.x
+                  y: widgetsPicture.y
+                  width: widgetsPicture.width
+                  height: widgetsPicture.height
+                  source: widgetsPicture
+                  autoPaddingEnabled: false
+                  blurEnabled: true
+                  blur: 1.0
+                  blurMax: 64
+                  blurMultiplier: Math.max(0, root.glassRadius * win.thumbScale / 64 - 1)
+                  saturation: root.glassSaturation
+                }
+                Rectangle {
+                  anchors.fill: parent
+                  color: "black"
+                  opacity: 1 - root.glassBrightness
+                }
+              }
+              Item {
+                id: windowsMask
+                anchors.fill: parent
+                visible: false
+                layer.enabled: windowsGlass.visible
+                Repeater {
+                  model: windowsGlass.visible ? tile.ws.windows : []
+                  Rectangle {
+                    required property var modelData
+                    visible: !modelData.fullscreen
+                    x: modelData.x * win.thumbScale
+                    y: modelData.y * win.thumbScaleY
+                    width: modelData.w * win.thumbScale
+                    height: modelData.h * win.thumbScaleY
+                    radius: root.windowRounding * win.thumbScale
+                    antialiasing: true
+                  }
+                }
               }
 
               Repeater {
@@ -1619,11 +1778,16 @@ Item {
                   // The tile that grows to fill the screen draws its windows at
                   // their own size instead, so they end up pixel-sharp.
                   readonly property real renderW: tile.big ? w.w : Math.min(1600, w.w)
-                  // Opening waits for the pictures of the full-size tile.
-                  readonly property bool waiting: root.preparing && tile.isOrigin && !!waylandToplevel && !shot.hasContent
-                  onWaitingChanged: root.waitingCaptures += waiting ? 1 : -1
-                  Component.onCompleted: if (waiting) root.waitingCaptures++
-                  Component.onDestruction: if (waiting) root.waitingCaptures--
+                  // Opening waits for every window's first picture (at most
+                  // prepareMs): one arriving during the zoom dropped frames.
+                  // (counted: what it added, as waiting may read false once the
+                  // tile is being destroyed)
+                  readonly property bool waiting: root.preparing && !!waylandToplevel && !shot.hasContent
+                  property bool counted: false
+                  function count() { if (waiting !== counted) { counted = waiting; root.waitingCaptures += waiting ? 1 : -1 } }
+                  onWaitingChanged: count()
+                  Component.onCompleted: count()
+                  Component.onDestruction: if (counted) root.waitingCaptures--
                   readonly property real renderH: renderW * w.h / w.w
 
                   x: w.x * win.thumbScale
@@ -1635,19 +1799,101 @@ Item {
                   // the window's own size and scaled with it: a border under a
                   // pixel wide is dropped, and the tile that grows to the screen
                   // must end with it whole.
+                  readonly property real barH: w.bar ? root.barHeight : 0
                   Rectangle {
                     visible: root.borderSize > 0 && !thumb.w.fullscreen
                     readonly property real bw: root.borderSize
                     x: -bw * win.thumbScale
-                    y: -bw * win.thumbScaleY
+                    y: -(bw + thumb.barH) * win.thumbScaleY
                     width: thumb.w.w + bw * 2
-                    height: thumb.w.h + bw * 2
+                    height: thumb.w.h + thumb.barH + bw * 2
                     transform: Scale { xScale: win.thumbScale; yScale: win.thumbScaleY }
                     radius: root.windowRounding + root.borderSize
                     color: "transparent"
                     antialiasing: true
                     border.width: bw
                     border.color: thumb.w.address === root.activeAddress ? root.activeBorder : root.inactiveBorder
+                  }
+
+                  // The titlebar, as omarchy-hyprland-titlebars draws it: the app's
+                  // icon on the left, minimize, maximize, tile and close on the
+                  // right (20 px buttons, 8 px apart, 10 px from the edge). Drawn
+                  // at the window's size and scaled, like the border.
+                  Item {
+                    visible: thumb.w.bar
+                    y: -thumb.barH * win.thumbScaleY
+                    width: thumb.w.w
+                    height: root.barHeight
+                    transform: Scale { xScale: win.thumbScale; yScale: win.thumbScaleY }
+                    Rectangle {
+                      anchors.fill: parent
+                      color: root.barColor
+                      topLeftRadius: root.windowRounding
+                      topRightRadius: root.windowRounding
+                      antialiasing: true
+                    }
+                    Image {
+                      x: 11
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: 16
+                      height: 16
+                      sourceSize: Qt.size(64, 64)
+                      source: thumb.w.icon
+                      fillMode: Image.PreserveAspectFit
+                      asynchronous: true
+                      smooth: true
+                      mipmap: true
+                    }
+                    Repeater {
+                      model: ["close", "tile", "maximize", "minimize"]
+                      Item {
+                        required property string modelData
+                        required property int index
+                        readonly property real stroke: 1
+                        x: parent.width - 10 - 20 - index * 28 + 4
+                        y: Math.floor((root.barHeight - 11) / 2)
+                        width: 11
+                        height: 11
+                        Rectangle {
+                          visible: modelData === "minimize"
+                          y: Math.floor((parent.height - parent.stroke) / 2)
+                          width: parent.width; height: parent.stroke
+                          color: root.barText
+                        }
+                        Rectangle {
+                          visible: modelData === "maximize" || modelData === "tile"
+                          anchors.fill: parent
+                          color: "transparent"
+                          border.width: parent.stroke
+                          border.color: root.barText
+                        }
+                        Rectangle {
+                          visible: modelData === "tile"
+                          x: Math.floor((parent.width - parent.stroke) / 2)
+                          width: parent.stroke; height: parent.height
+                          color: root.barText
+                        }
+                        Rectangle {
+                          visible: modelData === "tile"
+                          x: Math.floor(parent.width / 2)
+                          y: Math.floor((parent.height - parent.stroke) / 2)
+                          width: parent.width / 2; height: parent.stroke
+                          color: root.barText
+                        }
+                        Repeater {
+                          model: modelData === "close" ? [45, -45] : []
+                          Rectangle {
+                            required property var modelData
+                            anchors.centerIn: parent
+                            width: 11 * Math.SQRT2
+                            height: 1
+                            rotation: modelData
+                            antialiasing: true
+                            color: root.barText
+                          }
+                        }
+                      }
+                    }
                   }
 
                   // The app's icon stands in only for a window whose picture
@@ -1689,6 +1935,9 @@ Item {
                     Rectangle {
                       anchors.fill: parent
                       radius: root.windowRounding * thumb.renderW / thumb.w.w
+                      // Under a titlebar the top corners are the bar's.
+                      topLeftRadius: thumb.w.bar ? 0 : radius
+                      topRightRadius: thumb.w.bar ? 0 : radius
                       antialiasing: true
                     }
                   }
@@ -1718,10 +1967,10 @@ Item {
                       id: shot
                       anchors.fill: parent
                       smooth: true
-                      captureSource: thumb.waylandToplevel
-                      // Hidden, it keeps the last picture: opening has it at
-                      // once instead of waiting for a new one.
-                      live: root.open
+                      captureSource: root.mapped ? thumb.waylandToplevel : null
+                      // Still during the opening zoom: new pictures arriving then
+                      // dropped frames.
+                      live: root.open && !root.preparing && !root.revealing
                       paintCursor: false
                     }
                   }
