@@ -448,7 +448,13 @@ def build(events, args):
             cand = [k for k in key_times if tg.ns - 50e6 <= k <= tg.ns]
             a = cand[-1] if cand else tg.ns
         anchors.append((a, tg))
-    anchors.sort(key=lambda x: x[0])
+    # In the order the toggles happened (their lines), each anchored no earlier than the one
+    # before: key times in whole milliseconds (vkbd) can stamp the second press of a 0 ms double
+    # press before the first one, and the plugin then reverses at e = 1 right at the open's start.
+    anchors.sort(key=lambda x: x[1].ns)
+    for i in range(1, len(anchors)):
+        if anchors[i][0] < anchors[i - 1][0]:
+            anchors[i] = (anchors[i - 1][0], anchors[i][1])
 
     if not logged_segments:  # infer from the toggles (design rules, see the docstring)
         target = 1.0

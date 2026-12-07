@@ -52,6 +52,14 @@ struct wl_display* harness_connect(const char* tool, struct harness* h);
 // The peer check alone (used by harness_connect): 0 if the process at the
 // other end of the connected unix socket fd is expected_pid.
 int harness_check_peer(int fd, pid_t expected_pid, char* why, size_t whylen);
+// Connects to one of the checked nested instance's IPC sockets, name ".socket.sock"
+// (requests) or ".socket2.sock" (events), in $XDG_RUNTIME_DIR/hypr/<sig>/, and
+// checks SO_PEERCRED against the nested pid. h must come from a successful
+// harness_check_env/harness_connect. Returns the fd, or -1 with the reason in why.
+int harness_hypr_socket(const struct harness* h, const char* name, char* why, size_t whylen);
+// One Socket1 request (e.g. "j/monitors") to the checked nested instance. Returns
+// a malloc'ed NUL-terminated reply (free it), or NULL with the reason in why.
+char* harness_hypr_request(const struct harness* h, const char* request, char* why, size_t whylen);
 
 // ---- colours --------------------------------------------------------------
 // "RRGGBB" or "RRGGBBAA", optional leading '#'. Returns premultiplied

@@ -19,14 +19,37 @@
 //     --seconds N                              exit after N seconds
 //     --log PATH|-                             log configure/closed/map events (default stdout)
 //     --log-frames                             also log every frame callback
+//     --rects X,Y,W,H[:X,Y,W,H...]             transparent surface with these boxes (surface
+//                                              coordinates) in --color: cards on a full-size
+//                                              layer, like the shell's (with --moving, the bar
+//                                              and counter go in the first box)
+//     --image FILE                             a raw BGRA image of exactly the configured size
+//                                              (magick in.png -depth 8 BGRA:FILE)
+//     --workspaces DIR                         a per-workspace background like bfcavaco.background:
+//                                              DIR/wp-<id>.bgra (else DIR/wp-0.bgra, else --color)
+//                                              for the active workspace of --output, followed
+//                                              through the nested instance's Socket2 events (the
+//                                              sockets are checked like the Wayland one), with
+//     --slide-ms N                             a horizontal slide of N ms, easeOutQuint, towards
+//                                              the higher id (default 300; 0 = switch at once)
+//     --input-rects X,Y,W,H[:...]|none         the input region (surface coordinates): only these
+//                                              boxes take pointer input, the rest passes through,
+//                                              as with the shell's masked layers (default: the
+//                                              whole surface, the protocol default)
 //   SIGUSR1 unmaps (destroys) the layer surface, the next SIGUSR1 maps it again.
 //   SIGINT/SIGTERM exit cleanly. Exit status 0, 1 on errors, 2 usage, 3 refused.
+//   Log events: guard, map, configure, closed, unmap, frame (--log-frames), ws (the active
+//   workspace of --output after a Socket2 event), slide_start, slide_end, signal, timeout, exit.
 #include "common.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -66,13 +89,38 @@ static int         opt_edge = -1, opt_thickness = 48, opt_exclusive = INT32_MIN;
 static uint32_t    opt_kbd;
 static const char* opt_output;
 static long        opt_seconds;
+static int         opt_rects[16][4];
+static int         opt_nrects;
+static int         opt_in_rects[16][4];
+static int         opt_in_nrects = -1;  // -1: no input region set (whole surface)
+static const char* opt_image;
+static const char* opt_wsdir;
+static int         opt_slide_ms = 300;
+
+// --image / --workspaces: raw BGRA images (mmap'ed), by workspace id (0 = the general one)
+struct image {
+    int         id;      // workspace id, -1 = --image
+    const void* px;
+    size_t      size;
+    bool        missing;
+};
+static struct image images[64];
+static int          nimages;
+static struct harness g_h;
+static int          s2_fd = -1;
+static char         s2_buf[8192];
+static size_t       s2_len;
+static int          ws_shown = -1, ws_from = -1, ws_to = -1;  // workspaces mode
+static bool         sliding;
+static uint64_t     slide_t0, slide_frames;
 
 static void usage(void) {
     fprintf(stderr,
             "usage: layerclient [--layer background|bottom|top|overlay] [--namespace NAME] [--color RRGGBB[AA]]\n"
             "                   [--moving] [--box X,Y,W,H | --edge top|bottom|left|right [--thickness N]]\n"
             "                   [--exclusive N] [--keyboard none|exclusive|on_demand] [--output NAME]\n"
-            "                   [--seconds N] [--log PATH|-] [--log-frames]\n"
+            "                   [--seconds N] [--log PATH|-] [--log-frames] [--rects X,Y,W,H[:...]]\n"
+            "                   [--image FILE.bgra | --workspaces DIR [--slide-ms N]] [--input-rects X,Y,W,H[:...]|none]\n"
             "  runs only inside the harness (run-client.sh); SIGUSR1 toggles unmap/map\n");
     exit(2);
 }
@@ -83,29 +131,162 @@ static uint32_t contrast_color(void) {
     uint32_t r = (opt_color >> 16) & 255, g = (opt_color >> 8) & 255, b = opt_color & 255;
     return (r * 3 + g * 6 + b) / 10 > 110 ? 0xff101010 : 0xfff0f0f0;
 }
+// The box the moving bar and counter live in: the first --rects box, else the surface.
+static void live_box(int* x, int* y, int* w, int* h) {
+    if (opt_nrects) {
+        *x = opt_rects[0][0], *y = opt_rects[0][1], *w = opt_rects[0][2], *h = opt_rects[0][3];
+    } else {
+        *x = 0, *y = 0, *w = width, *h = height;
+    }
+}
 static int bar_w(void) {
-    return width / 64 > 8 ? width / 64 : 8;
+    int x, y, w, h;
+    live_box(&x, &y, &w, &h);
+    return w / 64 > 8 ? w / 64 : 8;
 }
 static int bar_x(uint64_t f) {
-    int step = width / 60 > 1 ? width / 60 : 1;  // crosses the surface in about one second
-    return (int)((f * (uint64_t)step) % (uint64_t)(width > 0 ? width : 1));
+    int x, y, w, h;
+    live_box(&x, &y, &w, &h);
+    int step = w / 60 > 1 ? w / 60 : 1;  // crosses the box in about one second
+    return x + (int)((f * (uint64_t)step) % (uint64_t)(w > 0 ? w : 1));
 }
 static int digit_h(void) {
-    int h = height / 8;
-    return h < 16 ? 16 : h > 120 ? 120 : h;
+    int x, y, w, h;
+    live_box(&x, &y, &w, &h);
+    int d = h / 8;
+    return d < 16 ? 16 : d > 120 ? 120 : d;
+}
+
+// ---- raw images (--image, --workspaces) ---------------------------------------------
+
+static const struct image* image_for(int id) {
+    for (int i = 0; i < nimages; i++)
+        if (images[i].id == id)
+            return images[i].missing ? NULL : &images[i];
+    if (nimages >= (int)(sizeof images / sizeof images[0]))
+        return NULL;
+    struct image* im = &images[nimages++];
+    memset(im, 0, sizeof *im);
+    im->id = id;
+    char path[4096];
+    if (id < 0)
+        snprintf(path, sizeof path, "%s", opt_image);
+    else
+        snprintf(path, sizeof path, "%s/wp-%d.bgra", opt_wsdir, id);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) {
+        if (fd >= 0)
+            close(fd);
+        im->missing = true;
+        return NULL;
+    }
+    void* p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) {
+        im->missing = true;
+        return NULL;
+    }
+    im->px = p, im->size = (size_t)st.st_size;
+    logln("image", "id=%d path=%s bytes=%zu", id, path, im->size);
+    return im;
+}
+
+// The picture of workspace id: its own, else the general one (0), else NULL (--color).
+static const uint32_t* ws_pixels(int id) {
+    const struct image* im = image_for(id);
+    if (!im && id != 0)
+        im = image_for(0);
+    if (!im && opt_image)
+        im = image_for(-1);
+    if (!im || im->size != (size_t)width * (size_t)height * 4)
+        return NULL;
+    return im->px;
+}
+
+static void copy_row(uint32_t* dst, const uint32_t* src, int n) {
+    if (src)
+        memcpy(dst, src, (size_t)n * 4);
+    else
+        for (int i = 0; i < n; i++)
+            dst[i] = opt_color | 0xff000000u;
+}
+
+// Ease of bfcavaco.background's slide: Hyprland's easeOutQuint, bezier (0.23, 1, 0.32, 1).
+static double ease_out_quint(double x) {
+    if (x <= 0)
+        return 0;
+    if (x >= 1)
+        return 1;
+    const double x1 = 0.23, y1 = 1, x2 = 0.32, y2 = 1;
+    double       lo = 0, hi = 1, t = x;
+    for (int i = 0; i < 40; i++) {  // invert x(t) by bisection
+        t        = (lo + hi) / 2;
+        double u = 1 - t, xt = 3 * x1 * u * u * t + 3 * x2 * u * t * t + t * t * t;
+        if (xt < x)
+            lo = t;
+        else
+            hi = t;
+    }
+    double u = 1 - t;
+    return 3 * y1 * u * u * t + 3 * y2 * u * t * t + t * t * t;
+}
+
+// One frame of the background: the shown workspace, or the slide between two.
+static void draw_background(struct shmbuf* b) {
+    const int W = b->w, H = b->h, sw = b->stride / 4;
+    if (!sliding) {
+        const uint32_t* px = ws_pixels(opt_wsdir ? ws_shown : -1);
+        for (int y = 0; y < H; y++)
+            copy_row(b->px + (size_t)y * (size_t)sw, px ? px + (size_t)y * (size_t)W : NULL, W);
+        return;
+    }
+    double p = opt_slide_ms > 0 ? (double)(now_ns() - slide_t0) / (opt_slide_ms * 1e6) : 1;
+    int    off = (int)lround(ease_out_quint(p) * W);
+    if (off > W)
+        off = W;
+    const uint32_t *from = ws_pixels(ws_from), *to = ws_pixels(ws_to);
+    const int       dir  = ws_to > ws_from ? 1 : -1;
+    for (int y = 0; y < H; y++) {
+        uint32_t*       row = b->px + (size_t)y * (size_t)sw;
+        const uint32_t* fr  = from ? from + (size_t)y * (size_t)W : NULL;
+        const uint32_t* tr  = to ? to + (size_t)y * (size_t)W : NULL;
+        if (dir > 0) {  // the old picture leaves to the left, the new one comes in from the right
+            copy_row(row, fr ? fr + off : NULL, W - off);
+            copy_row(row + (W - off), tr, off);
+        } else {
+            copy_row(row, tr ? tr + (W - off) : NULL, off);
+            copy_row(row + off, fr, W - off);
+        }
+    }
 }
 
 static void redraw(struct shmbuf* b, uint64_t f) {
+    if (opt_image || opt_wsdir) {
+        draw_background(b);
+        b->drawn = f;
+        return;
+    }
     if (!b->valid) {
-        fill_rect(b, 0, 0, b->w, b->h, opt_color);
+        if (opt_nrects) {
+            fill_rect(b, 0, 0, b->w, b->h, 0);
+            for (int i = 0; i < opt_nrects; i++)
+                fill_rect(b, opt_rects[i][0], opt_rects[i][1], opt_rects[i][2], opt_rects[i][3], opt_color);
+        } else {
+            fill_rect(b, 0, 0, b->w, b->h, opt_color);
+        }
         b->valid = true;
     } else if (opt_moving) {
-        fill_rect(b, bar_x(b->drawn), 0, bar_w(), b->h, opt_color);
+        int x, y, w, h;
+        live_box(&x, &y, &w, &h);
+        fill_rect(b, bar_x(b->drawn), y, bar_w(), h, opt_color);
     }
     if (opt_moving) {
+        int x, y, w, h;
+        live_box(&x, &y, &w, &h);
         uint32_t fg = contrast_color();
-        fill_rect(b, bar_x(f), 0, bar_w(), b->h, fg);
-        draw_number(b, 16, 16, digit_h(), 6, f, fg, opt_color);
+        fill_rect(b, bar_x(f), y, bar_w(), h, fg);
+        draw_number(b, x + 16, y + 16, digit_h(), 6, f, fg, opt_color);
     }
     b->drawn = f;
 }
@@ -115,24 +296,25 @@ static void request_frame(void);
 static void draw_and_commit(bool full_damage) {
     struct shmbuf* b = shmbuf_pick(shm, bufs, NBUF, width, height, opt_alpha);
     if (!b) {  // all buffers held by the compositor: try again next frame
-        if (opt_moving)
+        if (opt_moving || sliding)
             request_frame();
         wl_surface_commit(surface);
         return;
     }
     redraw(b, frame_no);
     wl_surface_attach(surface, b->buffer, 0, 0);
-    if (full_damage || !have_committed || !opt_moving) {
+    if (full_damage || !have_committed || !opt_moving || opt_image || opt_wsdir) {
         wl_surface_damage_buffer(surface, 0, 0, INT32_MAX, INT32_MAX);
     } else {
-        int nw, nh;
+        int nw, nh, x, y, w, h;
+        live_box(&x, &y, &w, &h);
         number_size(digit_h(), 6, &nw, &nh);
-        wl_surface_damage_buffer(surface, bar_x(committed_frame), 0, bar_w(), height);
-        wl_surface_damage_buffer(surface, bar_x(frame_no), 0, bar_w(), height);
-        wl_surface_damage_buffer(surface, 16, 16, nw, nh);
+        wl_surface_damage_buffer(surface, bar_x(committed_frame), y, bar_w(), h);
+        wl_surface_damage_buffer(surface, bar_x(frame_no), y, bar_w(), h);
+        wl_surface_damage_buffer(surface, x + 16, y + 16, nw, nh);
     }
     b->busy = true;
-    if (opt_moving)
+    if (opt_moving || sliding)
         request_frame();
     wl_surface_commit(surface);
     have_committed  = true;
@@ -146,6 +328,14 @@ static void frame_done(void* data, struct wl_callback* cb, uint32_t t) {
     frame_no++;
     if (opt_log_frames)
         logln("frame", "n=%llu cb_ms=%u", (unsigned long long)frame_no, t);
+    if (sliding) {
+        slide_frames++;
+        if ((double)(now_ns() - slide_t0) >= opt_slide_ms * 1e6) {
+            sliding  = false;
+            ws_shown = ws_to;
+            logln("slide_end", "ws=%d frames=%llu", ws_shown, (unsigned long long)slide_frames);
+        }
+    }
     if (surface)
         draw_and_commit(false);
 }
@@ -156,6 +346,87 @@ static void request_frame(void) {
         return;
     frame_cb = wl_surface_frame(surface);
     wl_callback_add_listener(frame_cb, &frame_listener, NULL);
+}
+
+// ---- --workspaces: follow the active workspace of --output ------------------------------
+
+// The active workspace of --output, from a Socket1 "j/monitors" request (-1 if unknown).
+static int query_active_ws(void) {
+    char  why[256] = "";
+    char* r        = harness_hypr_request(&g_h, "j/monitors", why, sizeof why);
+    if (!r) {
+        logln("ipc_error", "why=\"%s\"", why);
+        return -1;
+    }
+    int   id = -1;
+    char* p  = r;
+    while ((p = strstr(p, "\"name\":"))) {
+        p += 7;
+        while (*p == ' ')
+            p++;
+        size_t n = strlen(opt_output);
+        if (*p == '"' && !strncmp(p + 1, opt_output, n) && p[1 + n] == '"') {
+            char* a = strstr(p, "\"activeWorkspace\"");
+            char* i = a ? strstr(a, "\"id\":") : NULL;
+            if (i)
+                id = atoi(i + 5);
+            break;
+        }
+    }
+    free(r);
+    return id;
+}
+
+static void ws_sync(const char* event) {
+    int id = query_active_ws();
+    if (id < 0)
+        return;
+    int target = sliding ? ws_to : ws_shown;
+    if (id == target)
+        return;
+    logln("ws", "output=%s active=%d was=%d event=%s", opt_output, id, target, event);
+    if (ws_shown < 0 || opt_slide_ms <= 0 || !surface || !width) {
+        ws_shown = id;
+        sliding  = false;
+        if (surface && width)
+            draw_and_commit(true);
+        return;
+    }
+    ws_from      = target;
+    ws_to        = id;
+    slide_t0     = now_ns();
+    slide_frames = 0;
+    sliding      = true;
+    logln("slide_start", "from=%d to=%d dir=%d ms=%d", ws_from, ws_to, ws_to > ws_from ? 1 : -1, opt_slide_ms);
+    draw_and_commit(true);
+}
+
+// Reads the Socket2 events; any workspace or monitor event makes us look again.
+static int s2_read(void) {
+    ssize_t r = read(s2_fd, s2_buf + s2_len, sizeof s2_buf - 1 - s2_len);
+    if (r < 0 && (errno == EAGAIN || errno == EINTR))
+        return 0;
+    if (r <= 0)
+        return -1;
+    s2_len += (size_t)r;
+    s2_buf[s2_len] = 0;
+    char  first[64] = "";
+    char* line      = s2_buf;
+    char* nl;
+    while ((nl = strchr(line, '\n'))) {
+        *nl = 0;
+        if (!*first && (!strncmp(line, "workspace", 9) || !strncmp(line, "focusedmon", 10) || !strncmp(line, "moveworkspace", 13) ||
+                        !strncmp(line, "monitor", 7) || !strncmp(line, "destroyworkspace", 16) || !strncmp(line, "createworkspace", 15)))
+            snprintf(first, sizeof first, "%.*s", (int)strcspn(line, ">"), line);
+        line = nl + 1;
+    }
+    s2_len = strlen(line);
+    memmove(s2_buf, line, s2_len + 1);
+    if (s2_len >= sizeof s2_buf - 2)  // a line longer than the buffer: drop it
+        s2_len = 0;
+    if (*first)
+        ws_sync(first);
+    return 0;
 }
 
 // ---- layer surface ---------------------------------------------------------------------
@@ -201,6 +472,10 @@ static void map_surface(void) {
             exit(1);
         }
     }
+    if (opt_wsdir && ws_shown < 0) {
+        ws_shown = query_active_ws();
+        logln("ws", "output=%s active=%d was=-1 event=start", opt_output, ws_shown);
+    }
     surface = wl_compositor_create_surface(compositor);
     lsurf   = zwlr_layer_shell_v1_get_layer_surface(layer_shell, surface, out, opt_layer, opt_ns);
     zwlr_layer_surface_v1_add_listener(lsurf, &ls_listener, NULL);
@@ -225,6 +500,13 @@ static void map_surface(void) {
     }
     zwlr_layer_surface_v1_set_exclusive_zone(lsurf, exclusive);
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, opt_kbd);
+    if (opt_in_nrects >= 0) {
+        struct wl_region* rg = wl_compositor_create_region(compositor);
+        for (int i = 0; i < opt_in_nrects; i++)
+            wl_region_add(rg, opt_in_rects[i][0], opt_in_rects[i][1], opt_in_rects[i][2], opt_in_rects[i][3]);
+        wl_surface_set_input_region(surface, rg);
+        wl_region_destroy(rg);
+    }
     wl_surface_commit(surface);
     have_committed = false;
     logln("map", "namespace=%s layer=%u output=%s exclusive=%d", opt_ns, opt_layer, opt_output ? opt_output : "(compositor)", exclusive);
@@ -240,6 +522,9 @@ static void unmap_surface(void) {
         wl_surface_destroy(surface);
     lsurf   = NULL;
     surface = NULL;
+    if (sliding)
+        ws_shown = ws_to;
+    sliding = false;
     width = height = 0;
     for (int i = 0; i < NBUF; i++)  // the compositor may never release them now
         shmbuf_destroy(&bufs[i]);
@@ -358,22 +643,75 @@ int main(int argc, char** argv) {
             opt_seconds = parse_long(val, 1, 86400);
         } else if (!strcmp(a, "--log")) {
             logpath = val;
+        } else if (!strcmp(a, "--rects")) {
+            const char* p = val;
+            while (*p && opt_nrects < 16) {
+                int* r = opt_rects[opt_nrects];
+                int  n = 0;
+                if (sscanf(p, "%d,%d,%d,%d%n", &r[0], &r[1], &r[2], &r[3], &n) != 4 || r[2] <= 0 || r[3] <= 0)
+                    usage();
+                opt_nrects++;
+                p += n;
+                if (*p == ':')
+                    p++;
+                else if (*p)
+                    usage();
+            }
+            opt_alpha = true;
+        } else if (!strcmp(a, "--input-rects")) {
+            opt_in_nrects = 0;
+            const char* p = !strcmp(val, "none") ? "" : val;
+            while (*p && opt_in_nrects < 16) {
+                int* r = opt_in_rects[opt_in_nrects];
+                int  n = 0;
+                if (sscanf(p, "%d,%d,%d,%d%n", &r[0], &r[1], &r[2], &r[3], &n) != 4 || r[2] <= 0 || r[3] <= 0)
+                    usage();
+                opt_in_nrects++;
+                p += n;
+                if (*p == ':')
+                    p++;
+                else if (*p)
+                    usage();
+            }
+        } else if (!strcmp(a, "--image")) {
+            opt_image = val;
+        } else if (!strcmp(a, "--workspaces")) {
+            opt_wsdir = val;
+        } else if (!strcmp(a, "--slide-ms")) {
+            opt_slide_ms = (int)parse_long(val, 0, 10000);
         } else {
             usage();
         }
     }
     if (opt_box[0] >= 0 && opt_edge >= 0)
         usage();
+    if ((opt_image || opt_wsdir) && (opt_moving || opt_nrects))
+        usage();
+    if (opt_wsdir && !opt_output) {
+        fprintf(stderr, "layerclient: --workspaces needs --output\n");
+        usage();
+    }
+    if (opt_image || opt_wsdir)
+        opt_alpha = false;
 
     int sfd = signals_fd();
     if (sfd < 0) {
         fprintf(stderr, "layerclient: signalfd failed\n");
         return 1;
     }
-    struct harness h;
-    dpy = harness_connect("layerclient", &h);  // exits with 3 unless this is the nested harness instance
+    dpy = harness_connect("layerclient", &g_h);  // exits with 3 unless this is the nested harness instance
     log_open(logpath);
-    logln("guard", "ok sig=%s wl=%s pid=%d", h.sig, h.wl, (int)h.pid);
+    logln("guard", "ok sig=%s wl=%s pid=%d", g_h.sig, g_h.wl, (int)g_h.pid);
+    if (opt_wsdir) {
+        char why[256] = "";
+        s2_fd         = harness_hypr_socket(&g_h, ".socket2.sock", why, sizeof why);
+        if (s2_fd < 0) {
+            fprintf(stderr, "layerclient: REFUSING: Socket2: %s\n", why);
+            return 3;
+        }
+        fcntl(s2_fd, F_SETFL, fcntl(s2_fd, F_GETFL) | O_NONBLOCK);
+        logln("socket2", "ok");
+    }
 
     struct wl_registry* reg = wl_display_get_registry(dpy);
     wl_registry_add_listener(reg, &registry_listener, NULL);
@@ -396,8 +734,8 @@ int main(int argc, char** argv) {
     map_surface();
     int status = 0;
     for (bool running = true; running && !closed_by_compositor;) {
-        struct pollfd extra[2] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}};
-        int           r        = wl_wait(dpy, extra, tfd >= 0 ? 2 : 1, -1);
+        struct pollfd extra[3] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}, {s2_fd, POLLIN, 0}};
+        int           r        = wl_wait(dpy, extra, s2_fd >= 0 ? 3 : tfd >= 0 ? 2 : 1, -1);
         if (r < 0) {
             log_display_error("layerclient", dpy);
             status = 1;
@@ -418,6 +756,11 @@ int main(int argc, char** argv) {
         if (tfd >= 0 && (extra[1].revents & POLLIN)) {
             logev("timeout");
             running = false;
+        }
+        if (s2_fd >= 0 && (extra[2].revents & (POLLIN | POLLHUP | POLLERR)) && s2_read() < 0) {
+            logev("socket2_closed");
+            close(s2_fd);
+            s2_fd = -1;
         }
     }
     if (status == 0) {

@@ -1,0 +1,82 @@
+<!doctype html>
+<!--
+  Omaspaces native: a quiet "web app" page for the live-like scene (scene-live.sh). It stands in
+  for the browser windows and --app windows of a desktop: a header, a sidebar, a list of rows and
+  a clock that changes once per second, like a chat or mail app at rest. Local only: no network,
+  no external fonts or scripts.
+
+  Query options (all optional):
+    name=TEXT    shown in the header and the window title (letters, digits, spaces, - and _)
+    hue=200      the accent colour's hue (0-359)
+    tick=1000    milliseconds between clock updates (0 = never: a fully static page)
+    tag=NAME     added to the console lines (OMASPACES-APP t_ms=... ticks=N vis=... tag=NAME),
+                 written every 10 ticks and on visibilitychange
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>omaspaces app</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font: 15px/1.4 sans-serif; color: #c0caf5; background: #1a1b26; }
+  header { height: 56px; display: flex; align-items: center; gap: 16px; padding: 0 20px; background: var(--accent); color: #11121a; font-weight: bold; font-size: 20px; }
+  header .clock { margin-left: auto; font-family: monospace; font-size: 18px; }
+  main { display: flex; height: calc(100% - 56px); }
+  nav { width: 260px; background: #16161e; padding: 12px 0; }
+  nav div { padding: 8px 20px; }
+  nav div.on { background: #2a2e44; border-left: 4px solid var(--accent); }
+  section { flex: 1; padding: 16px 24px; overflow: hidden; }
+  .row { display: flex; gap: 14px; align-items: center; padding: 10px 0; border-bottom: 1px solid #2a2e44; }
+  .dot { width: 36px; height: 36px; border-radius: 50%; background: var(--accent); opacity: 0.8; flex: none; }
+  .row b { display: block; color: #e0e4ff; }
+  .row span { color: #7a80a8; }
+</style>
+</head>
+<body>
+<header><span id="name">app</span><span class="clock" id="clock"></span></header>
+<main><nav id="nav"></nav><section id="list"></section></main>
+<script>
+"use strict";
+(function () {
+  const q = new URLSearchParams(location.search);
+  const name = /^[A-Za-z0-9 _-]{1,40}$/.test(q.get("name") || "") ? q.get("name") : "app";
+  const hue = Math.max(0, Math.min(359, parseInt(q.get("hue") || "200", 10) || 0));
+  const tick = Math.max(0, parseInt(q.get("tick") || "1000", 10) || 0);
+  const tag = /^[A-Za-z0-9_-]{1,32}$/.test(q.get("tag") || "") ? " tag=" + q.get("tag") : "";
+  document.documentElement.style.setProperty("--accent", `hsl(${hue} 60% 62%)`);
+  document.title = name;
+  document.getElementById("name").textContent = name;
+  const nav = document.getElementById("nav");
+  ["Inbox", "Today", "Projects", "Archive", "Settings"].forEach((t, i) => {
+    const d = document.createElement("div");
+    d.textContent = t;
+    if (i === 0) d.className = "on";
+    nav.appendChild(d);
+  });
+  const list = document.getElementById("list");
+  for (let i = 0; i < 18; i++) {
+    const r = document.createElement("div");
+    r.className = "row";
+    r.innerHTML = `<div class="dot"></div><div><b>Item ${i + 1} of ${name}</b><span>A line of text that stays the same, row ${i + 1}</span></div>`;
+    list.appendChild(r);
+  }
+  const clock = document.getElementById("clock");
+  let ticks = 0;
+  const log = (what) => console.log(`OMASPACES-APP t_ms=${performance.now().toFixed(1)} ticks=${ticks} vis=${document.visibilityState} ${what}` + tag);
+  const show = () => {
+    const d = new Date();
+    clock.textContent = d.toTimeString().slice(0, 8);
+  };
+  show();
+  if (tick > 0)
+    setInterval(() => {
+      ticks++;
+      show();
+      if (ticks % 10 === 0) log("event=tick");
+    }, tick);
+  document.addEventListener("visibilitychange", () => log("event=visibilitychange"));
+  log("event=start");
+})();
+</script>
+</body>
+</html>

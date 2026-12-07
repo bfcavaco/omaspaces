@@ -13,22 +13,28 @@ only read logs and recordings.
 | `conflog` | xdg-toplevel window that logs configures (including `suspended`), focus, keys, pointer and frame callbacks |
 | `presented.py` | analyses the plugin's `debug_timing` log: presented intervals, key-to-frame latency, delta-e against the curve |
 | `framediff.py` | per-region differences between the frames of a recording (ghost and liveness checks) |
+| `framecap` | ext-image-copy-capture of one output: a ring of the last N frames with their presentation times, written as PPM |
+| `s2log` | logs the nested instance's Socket2 events (`openlayer>>`, `omaspaces>>opened`, ...) |
+| `pixdiff` | per-channel difference of two PPM images, with masks, a region and a histogram |
 | `../pages/video.html` | local page: canvas redrawn on every animation frame next to a `<video>` given in the query string |
+| `../pages/app.html` | local page: a quiet web-app stand-in (header, list, a clock once per second) |
 
 ## Build
 
 ```sh
-native/test/tools/build.sh            # all four C tools; prints the output folder
+native/test/tools/build.sh            # all C tools; prints the output folder
 native/test/tools/build.sh --force vkbd
 ```
 
 Binaries go to `$HOME/.cache/omaspaces-native/tools/` (override with
 `OMASPACES_TOOLS_DIR`; a folder inside the repository is refused). The client
 code of the protocols is generated there, in `gen/`, by `wayland-scanner`:
-xdg-shell and ext-session-lock-v1 from the system's wayland-protocols,
+xdg-shell, ext-session-lock-v1, pointer-constraints, relative-pointer,
+ext-image-capture-source-v1, ext-image-copy-capture-v1 and
+ext-foreign-toplevel-list-v1 from the system's wayland-protocols,
 wlr-layer-shell v5 and virtual-keyboard v1 from `proto/` (this system installs
 no XML for those two; both were reconstructed and checked against the wire
-signatures in Hyprland 0.57.2). Needs gcc, pkg-config, wayland-scanner,
+signatures in Hyprland 0.57.2). `pixdiff` is plain C (no Wayland, no guard). Needs gcc, pkg-config, wayland-scanner,
 libwayland-client and libxkbcommon. The build is warning-free with
 `-Wall -Wextra -Wshadow -Wformat=2`. A tool is rebuilt only when its sources
 or protocol XML are newer.
@@ -54,7 +60,11 @@ reason (`REFUSING: ...`) on any failure:
 - after connecting, `SO_PEERCRED` of the socket is that pid (and our uid).
 
 `run-client.sh` sets all of this up. `vkbd --check-env` runs only the checks
-(no connection) and prints `ok sig=... wl=... pid=...`.
+(no connection) and prints `ok sig=... wl=... pid=...`. Tools that talk to
+Hyprland's own sockets (`s2log`, `layerclient --workspaces`) open only
+`$XDG_RUNTIME_DIR/hypr/<state/sig>/.socket.sock` or `.socket2.sock` of that
+checked signature and verify `SO_PEERCRED` against the nested pid, like
+`hctl.sh`.
 
 ## Running them
 
@@ -144,7 +154,9 @@ Behaviour of the nested Hyprland that vkbd handles:
 layerclient [--layer background|bottom|top|overlay] [--namespace NAME] [--color RRGGBB[AA]]
             [--moving] [--box X,Y,W,H | --edge top|bottom|left|right [--thickness N]]
             [--exclusive N] [--keyboard none|exclusive|on_demand] [--output NAME]
-            [--seconds N] [--log PATH|-] [--log-frames]
+            [--seconds N] [--log PATH|-] [--log-frames] [--rects X,Y,W,H[:...]]
+            [--image FILE.bgra | --workspaces DIR [--slide-ms N]]
+            [--input-rects X,Y,W,H[:...]|none]
 ```
 
 Defaults: layer `top`, namespace `omaspaces-test`, colour `3060a0` (`AA` < `ff`:
@@ -155,7 +167,24 @@ recordings show whether the layer is live; without it the surface is drawn
 once. `--output` takes a `wl_output` name (`NESTED-2`). SIGUSR1 unmaps
 (destroys the surface), the next SIGUSR1 maps it again; SIGINT/SIGTERM exit
 cleanly; the compositor's `closed` exits. Log events: `map`, `configure`,
-`closed`, `unmap`, `frame` (with `--log-frames`), `exit`.
+`closed`, `unmap`, `frame` (with `--log-frames`), `ws`, `slide_start`,
+`slide_end`, `exit`.
+
+Stand-ins for the shell's full-output layers (scene-live.sh):
+
+- `--rects X,Y,W,H[:...]` draws only these boxes (surface coordinates) in
+  `--color` on a transparent surface: the cards of a full-size layer. With
+  `--moving` the bar and counter go in the first box.
+- `--input-rects X,Y,W,H[:...]|none` sets the input region: only these boxes
+  take the pointer, the rest passes through (the shell masks its layers the
+  same way). Default: the whole surface.
+- `--image FILE` shows a raw BGRA image of exactly the configured size
+  (`magick in.png -depth 8 BGRA:FILE`).
+- `--workspaces DIR` is a per-workspace background like bfcavaco.background:
+  `DIR/wp-<id>.bgra` (else `DIR/wp-0.bgra`, else the colour) for the active
+  workspace of `--output`, followed through the nested instance's Socket2
+  events, with a horizontal easeOutQuint slide of `--slide-ms` (default 300,
+  0 switches at once) towards the higher id.
 
 ```sh
 $HS/run-client.sh wall $T/layerclient --layer background --namespace test-wall --color 203040 --output NESTED-1
@@ -194,7 +223,7 @@ $HS/run-client.sh -f $T/lockclient --seconds 5 --log -
 
 ```
 conflog [--app-id ID] [--title TEXT] [--size WxH] [--color RRGGBB] [--log PATH|-]
-        [--motion] [--no-frame-log]
+        [--motion] [--no-frame-log] [--lone-alt] [--lock-pointer] [--popup-grab] [--dnd]
 ```
 
 An xdg-toplevel (xdg_wm_base v6, so the compositor can send `suspended`) that
@@ -205,6 +234,27 @@ logs `configure` (size, `states=`, `suspended=`, `activated=`), `configure_ack`,
 `button` (`lag_ms`), `axis` and, with `--motion`, `motion`. It redraws a
 6-digit counter on every frame callback and four status squares at the top
 left: activated green, suspended red, keyboard focus yellow, pointer inside blue.
+Focus and pointer lines end with `surface=main|popup|other|none`.
+
+Clients that need special care when the overview takes the input (design
+§9.1, §9.2; O21 and O22):
+
+- `--lone-alt` behaves like an app with a menu bar on a lone Alt: an Alt
+  press with no other key held arms it (`alt_armed`), any other key or button
+  disarms it, and the Alt release while armed toggles the menu
+  (`menu_toggle shown= n=`, a magenta strip at the top). If the overview's
+  Alt+Up reaches the client only as a lone Alt, the menu flips.
+- `--lock-pointer` keeps a persistent `zwp_locked_pointer_v1` on the window
+  (`ptr_locked`, `ptr_unlocked`; with `--motion` also `rel_motion`; a cyan
+  fifth square while locked), like a game or a 3D viewer.
+- `--popup-grab` and a right click open a grabbing `xdg_popup` (240x160 at
+  the pointer; `popup_open`, `popup_configure`, `popup_done` when the
+  compositor dismisses it); `--popup-grab` also opens it on the `p` key.
+- `--dnd` starts a drag (text/plain, copy or move) on a left button press
+  inside the window and logs both sides: `dnd_start`, `dnd_target`,
+  `dnd_send`, `dnd_action`, `dnd_drop_performed`, `dnd_finished`,
+  `dnd_cancelled`, `offer_enter` (`own=1` for its own drag), `offer_leave`,
+  `offer_motion` (with `--motion`) and `offer_drop`.
 
 ```sh
 $HS/run-client.sh clog $T/conflog --app-id clog --log $H/out/clog.log
@@ -216,6 +266,76 @@ Measured in the harness: `suspended` arrived about 12 ms after its workspace
 was hidden; frame callbacks continued during the workspace slide (about 0.7 s)
 and then stopped; on showing it again, `suspended` cleared and callbacks
 resumed at the refresh rate within about 13 ms.
+
+## framecap
+
+```
+framecap --output NAME --dir DIR [--ring N] [--seconds S] [--log PATH|-] [--cursor]
+```
+
+Captures every frame of one output with ext-image-copy-capture-v1 (an
+ext-output-image-capture-source of the `wl_output` named `NAME`) into a ring
+of the last N shm buffers (2-64, default 12; XRGB8888 preferred). Each capture
+asks for the full damage. The log has one line per frame, `frame seq=
+pres_ns= ready_ns= dt_ms= damage=x,y,w,h`; `pres_ns` is the frame's
+presentation time from the protocol, which Hyprland sets at the output commit
+(it matched the plugin's `presented t=` within about 11 us). On SIGUSR1,
+SIGINT, SIGTERM or after `--seconds` it writes the ring as
+`DIR/frame-<seq>.ppm` (RGB, binary) and `DIR/frames.tsv` (`seq pres_ns
+ready_ns dx dy dw dh file`) and exits. `--cursor` paints the cursor. Exit 0,
+1 error, 2 usage, 3 refused.
+
+Hyprland copies a frame at the commit of the output, so a capture misses a
+frame while the previous copy is still pending: measured on the live-like
+scene, about every other frame under load. To compare "the last overview
+frame" with "the first plain frame", match the captures to the plugin's
+timing log by `pres_ns` and check that the frames you need were caught.
+
+```sh
+$HS/run-client.sh cap $T/framecap --output NESTED-3 --dir $H/out/cap --ring 16 --log $H/out/cap.log
+$HS/hctl.sh omaspaces toggle; sleep 1; $HS/hctl.sh omaspaces toggle; sleep 1
+kill -USR1 "$(cat $H/state/clients/cap.pid)"; cat $H/out/cap/frames.tsv
+```
+
+## s2log
+
+```
+s2log [--log PATH|-] [--filter PREFIX[,PREFIX...]] [--seconds S]
+```
+
+Connects to the nested instance's Socket2 (after the harness guard and a
+`SO_PEERCRED` check of the socket) and logs each event as `<ns> s2
+name>>data`. `--filter` keeps the events whose line starts with one of the
+prefixes (`openlayer,closelayer,omaspaces`). Used for O8: the plugin's
+`openlayer>>bfcavaco-omaspaces` and `omaspaces>>opened` at the open,
+`closelayer>>bfcavaco-omaspaces` and `omaspaces>>closed` at CLOSED.
+
+```sh
+$HS/run-client.sh s2 $T/s2log --filter openlayer,closelayer,omaspaces --log $H/out/s2.log
+```
+
+## pixdiff
+
+```
+pixdiff A.ppm B.ppm [--mask X,Y,W,H]... [--region X,Y,W,H] [--threshold T] [--max N] [--diff OUT.ppm]
+```
+
+Compares two binary PPM images of the same size (8 bits per channel) channel
+by channel and prints one line:
+
+```
+max=3 over=12 pixels=3686400 mean=0.0001 bbox=100,40,8,3 hist=3686388,0,0,12,0,0,0,0 worst=104,41
+```
+
+`max` is the largest channel difference, `over` the number of pixels whose
+difference exceeds `--threshold` (default 2), `bbox` their bounding box,
+`hist` the pixel counts by difference (0, 1, 2, 3-4, 5-8, 9-16, 17-32, 33+).
+`--mask` (repeatable, up to 64) ignores boxes such as live video,
+`--region` compares only one box, `--diff` writes an image that is black where
+the pixels are equal and shows the difference amplified 8x elsewhere (masked
+boxes dark blue). Exit 1 when `--max N` is given and `max` > N, 2 on errors
+(sizes differ, not a P6 file with maxval 255; ImageMagick writes 16-bit PPM
+unless given `-depth 8`). `shot.sh OUTPUT FILE -t ppm` writes the input.
 
 ## presented.py
 
@@ -341,7 +461,7 @@ threshold 4, the whole fade with `--thresh 0`). `--selftest` covers exact odd
 crops on yuv420p, a faint 12-level box, clipping, windows, the checks,
 `--against` and variable frame rate.
 
-## pages/video.html
+## pages/video.html and pages/app.html
 
 A local page (no network, fonts or scripts from elsewhere): a canvas redrawn
 on every `requestAnimationFrame` (6-digit counter and a bar crossing it once
@@ -349,7 +469,13 @@ per 60 frames) next to a `<video>`. Query options: `src=URL` (required for the
 video), `layout=split|video|canvas`, `loop=1`, `muted=1`, `rate=1`,
 `fit=contain|cover|fill`, `log=1` (seconds between status lines, 0 = events
 only), `title=0` (1: counters in the window title, visible with
-`hctl.sh -j clients`), `bg=RRGGBB`.
+`hctl.sh -j clients`), `bg=RRGGBB`, `tag=NAME` (added to every console line,
+so several windows of one browser can share its log).
+
+`app.html` stands in for the quiet windows of a desktop (mail, chat, `--app`
+windows): a header with a clock that changes once per second, a sidebar and a
+list. Options `name=`, `hue=`, `tick=MS` (0: fully static) and `tag=`; it
+logs `OMASPACES-APP t_ms= ticks= vis= event=start|tick|visibilitychange`.
 
 It logs to the console, which Chrome writes to stderr with
 `--enable-logging=stderr`:

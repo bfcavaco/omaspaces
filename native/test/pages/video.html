@@ -22,6 +22,8 @@
     title=0        1: also put the counters in the window title (visible with
                    hyprctl clients); changes the title once per log period
     bg=101418      background colour (RRGGBB)
+    tag=NAME       added to every console line as tag=NAME (several windows in one
+                   browser log; letters, digits, - and _ only)
 
   Console lines (Chrome writes them to stderr with --enable-logging=stderr):
     OMASPACES-VIDEO t_ms=... raf=N raf_fps=F raf_maxgap_ms=G vis=visible
@@ -68,6 +70,8 @@
   const useTitle = flag("title", "0");
   const bgOpt = opt("bg", "101418");
   const bg = /^[0-9a-fA-F]{6}$/.test(bgOpt) ? "#" + bgOpt : "#101418";
+  const tagOpt = opt("tag", "");
+  const tag = /^[A-Za-z0-9_-]{1,32}$/.test(tagOpt) ? " tag=" + tagOpt : "";
   document.body.style.background = bg;
 
   const wrap = document.getElementById("wrap");
@@ -77,7 +81,7 @@
   const ctx = canvas.getContext("2d", { alpha: false });
   wrap.className = layout;
 
-  const log = (line) => console.log(line);
+  const log = (line) => console.log(line + tag);
   const ev = (name, detail) => {
     log(`OMASPACES-VIDEO-EVENT t_ms=${performance.now().toFixed(1)} name=${name}` + (detail ? " " + detail : ""));
   };

@@ -14,6 +14,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -359,6 +360,85 @@ int harness_check_peer(int fd, pid_t expected_pid, char* why, size_t whylen) {
         REFUSE("the compositor at the other end runs as another user");
 out:
     return rc;
+}
+
+int harness_hypr_socket(const struct harness* h, const char* name, char* why, size_t whylen) {
+    int                rc = 0, fd = -1;
+    struct sockaddr_un sa = {.sun_family = AF_UNIX};
+    const char*        rt = getenv("XDG_RUNTIME_DIR");
+    if (!h || !is_sig(h->sig) || h->pid <= 1)
+        REFUSE("no checked nested instance");
+    if (strcmp(name, ".socket.sock") && strcmp(name, ".socket2.sock"))
+        REFUSE("unknown socket name %s", name);
+    if (!rt || rt[0] != '/' || !fmt_ok(sa.sun_path, sizeof sa.sun_path, "%s/hypr/%s/%s", rt, h->sig, name))
+        REFUSE("bad socket path");
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        REFUSE("socket: %s", strerror(errno));
+    if (connect(fd, (struct sockaddr*)&sa, sizeof sa))
+        REFUSE("cannot connect to %s: %s", sa.sun_path, strerror(errno));
+    if (harness_check_peer(fd, h->pid, why, whylen))
+        rc = -1;
+out:
+    if (rc && fd >= 0)
+        close(fd);
+    return rc ? -1 : fd;
+}
+
+char* harness_hypr_request(const struct harness* h, const char* request, char* why, size_t whylen) {
+    int fd = harness_hypr_socket(h, ".socket.sock", why, whylen);
+    if (fd < 0)
+        return NULL;
+    size_t len = strlen(request), off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, request + off, len - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            snprintf(why, whylen, "write: %s", strerror(errno));
+            close(fd);
+            return NULL;
+        }
+        off += (size_t)w;
+    }
+    size_t cap = 65536, n = 0;
+    char*  buf = malloc(cap);
+    while (buf) {
+        if (n + 4096 > cap) {
+            char* nb = cap < (64u << 20) ? realloc(buf, cap * 2) : NULL;
+            if (!nb) {
+                free(buf);
+                buf = NULL;
+                break;
+            }
+            buf = nb, cap *= 2;
+        }
+        struct pollfd pf = {fd, POLLIN, 0};
+        if (poll(&pf, 1, 2000) <= 0) {  // Hyprland closes the socket after the reply
+            snprintf(why, whylen, "no reply within 2 s");
+            free(buf);
+            buf = NULL;
+            break;
+        }
+        ssize_t r = read(fd, buf + n, cap - n - 1);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            snprintf(why, whylen, "read: %s", strerror(errno));
+            free(buf);
+            buf = NULL;
+            break;
+        }
+        if (r == 0)
+            break;
+        n += (size_t)r;
+    }
+    close(fd);
+    if (buf)
+        buf[n] = 0;
+    else if (!*why)
+        snprintf(why, whylen, "out of memory");
+    return buf;
 }
 
 struct wl_display* harness_connect(const char* tool, struct harness* h) {
