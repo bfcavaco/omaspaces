@@ -785,6 +785,24 @@ Item {
   // to fill the screen while the rest fades; the switch happens underneath.
   function hide(chosenId) {
     if (!root.open) return
+    // Still preparing: nothing is on screen yet (all of it at opacity 0.003),
+    // so closing just lets go, with nothing drawn. Through the grow below, a
+    // quick second Alt+Up showed the mosaic, or the tile halfway, for a few
+    // frames first. (commit() sets pendingWorkspace after this returns, and
+    // closeTimer switches to it.)
+    if (root.preparing) {
+      prepareTimer.stop()
+      widgetsWaitTimer.stop()
+      root.waitingWidgets = false
+      root.targets = ({})
+      root.entering = false
+      // open first: with preparing still true nothing turns visible between.
+      root.open = false
+      root.preparing = false
+      closeTimer.interval = 1
+      closeTimer.restart()
+      return
+    }
     endReveal()
     var targets = {}
     for (var name in root.boards) {
