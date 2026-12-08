@@ -102,6 +102,12 @@ OMASPACES_NS {
                 else
                     cancelNow(false, "exception");
             } catch (...) {}
+            try { // LT-02 backstop: input still taken at CLOSED is given back (deferred: we may be inside the handler stack's dispatch)
+                if (g->state == EState::CLOSED && (g->input.held || g->input.closingGuard) && !g->input.releaseLater) {
+                    tlog("fault", "release=backstop held={} guard={}", g->input.held ? 1 : 0, g->input.closingGuard ? 1 : 0);
+                    input::releaseLater();
+                }
+            } catch (...) {}
             notifyOnce("fault", std::format("an error in {} closed the overview; see the Hyprland log", where ? where : "?"));
             g->diag.inFault = false;
         } catch (...) {
@@ -195,7 +201,7 @@ OMASPACES_NS {
             g->diag.stateDir = resolveStateDir(g->diag.stateDirOk);
             g->diag.timing.reserve(kTimingFlushBytes + 4096);
             g->diag.flushTimer = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) { timingFlush(); }, nullptr);
-            g_pEventLoopManager->addTimer(g->diag.flushTimer);
+            hooks::addTimer(g->diag.flushTimer);
         } catch (...) {}
     }
 
@@ -203,10 +209,7 @@ OMASPACES_NS {
         try {
             if (!g)
                 return;
-            if (g->diag.flushTimer) {
-                g_pEventLoopManager->removeTimer(g->diag.flushTimer);
-                g->diag.flushTimer.reset();
-            }
+            hooks::removeTimer(g->diag.flushTimer);
             timingFlush();
             if (g->diag.timingFd >= 0) {
                 ::close(g->diag.timingFd);

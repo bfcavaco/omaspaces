@@ -160,6 +160,10 @@ OMASPACES_NS {
         p.R             = R;
         const float e   = std::clamp(g->zoom.value(t), 0.F, 1.F);
         p.e             = e;
+        // Less than half a pixel from the full output, the big tile is the full output: scale
+        // exactly 1, so the last frames of a close match the plain desktop (at a scale just
+        // below 1 the windows lose their last pixel row and column).
+        const float eBig = (1.F - e) * static_cast<float>(std::max(W, H) * mon->m_scale) < 0.5F ? 1.F : e;
         const float decor = std::clamp(g->decor.value(t), 0.F, 1.F), others = std::clamp(g->others.value(t), 0.F, 1.F);
         const float grey  = std::clamp(f.grey.value(t), 0.F, 1.F);
         const auto  bigIt = g->big.find(mon->m_id);
@@ -194,8 +198,8 @@ OMASPACES_NS {
             tp.selected   = selHere && tp.id == g->sel.workspace;
             const CBox base = tileBox(p.layout, i);
             if (tp.big) {
-                tp.box     = lerpBox(base, full, e);
-                tp.radius  = R * (1 - e);
+                tp.box     = lerpBox(base, full, eBig);
+                tp.radius  = R * (1 - eBig);
                 tp.shadowA = 0.45F * decor;
                 tp.frameA  = tp.active ? decor : 0;
                 tp.wallA   = 1;

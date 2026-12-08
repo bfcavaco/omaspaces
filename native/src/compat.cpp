@@ -135,6 +135,7 @@ OMASPACES_NS {
                 g->toggledEvent.reset();
                 return false;
             }
+            ++g->hooks.eventsAdded;
             return true;
         }
 
@@ -145,17 +146,21 @@ OMASPACES_NS {
             // removeEvent would make the Lua side log "event not found" on every reload. Adding it
             // again emits pluginEventAdded, which registers it in the new Lua state.
             auto& events = Event::bus()->m_events.plugin;
-            if (const auto it = events.find(kEventName); it != events.end() && it->second == g->toggledEvent)
+            if (const auto it = events.find(kEventName); it != events.end() && it->second == g->toggledEvent) {
                 events.erase(it);
+                ++g->hooks.eventsRemoved;
+            }
             if (!HyprlandAPI::addEvent(g->handle, g->toggledEvent)) {
                 g->toggledEvent.reset(); // emits stop; unregisterAll skips the removal
                 logErr("re-adding the bus event {} after a config reload failed", kEventName);
-            }
+            } else
+                ++g->hooks.eventsAdded;
         }
 
         void registerCommands() {
             g->luaToggle = HyprlandAPI::addLuaFunction(g->handle, kLuaNs, "toggle", luaToggle);
             g->luaState  = HyprlandAPI::addLuaFunction(g->handle, kLuaNs, "state", luaState);
+            g->hooks.luaAdded += (g->luaToggle ? 1 : 0) + (g->luaState ? 1 : 0);
             if (!g->luaToggle)
                 throw std::runtime_error("addLuaFunction(omaspaces.toggle) failed");
             if (!g->luaState)
@@ -163,26 +168,30 @@ OMASPACES_NS {
             g->hyprctl = HyprlandAPI::registerHyprCtlCommand(g->handle, IPC::Socket1::SCommand{.name = "omaspaces", .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = onHyprctl});
             if (!g->hyprctl)
                 logErr("registerHyprCtlCommand(omaspaces) failed");
+            else
+                ++g->hooks.hyprctlAdded;
         }
 
         void unregisterAll() noexcept {
             try {
                 if (g->toggledEvent) {
-                    HyprlandAPI::removeEvent(g->handle, kEventName);
+                    if (HyprlandAPI::removeEvent(g->handle, kEventName))
+                        ++g->hooks.eventsRemoved;
                     g->toggledEvent.reset();
                 }
             } catch (...) {}
             try {
                 if (g->hyprctl) {
-                    HyprlandAPI::unregisterHyprCtlCommand(g->handle, g->hyprctl);
+                    if (HyprlandAPI::unregisterHyprCtlCommand(g->handle, g->hyprctl))
+                        ++g->hooks.hyprctlRemoved;
                     g->hyprctl.reset();
                 }
             } catch (...) {}
             try {
-                if (g->luaToggle)
-                    HyprlandAPI::removeLuaFunction(g->handle, kLuaNs, "toggle");
-                if (g->luaState)
-                    HyprlandAPI::removeLuaFunction(g->handle, kLuaNs, "state");
+                if (g->luaToggle && HyprlandAPI::removeLuaFunction(g->handle, kLuaNs, "toggle"))
+                    ++g->hooks.luaRemoved;
+                if (g->luaState && HyprlandAPI::removeLuaFunction(g->handle, kLuaNs, "state"))
+                    ++g->hooks.luaRemoved;
                 g->luaToggle = g->luaState = false;
             } catch (...) {}
         }
@@ -216,9 +225,22 @@ OMASPACES_NS {
         }
 
         void onLayerOpened(const PHLLS& ls) {
-            if (!g || !ls || g->state == EState::CLOSED || ls->m_namespace != kQmlLayer)
+            if (!g || !ls)
                 return;
-            cancelNow(false, "qml overlay opened");
+            const bool grabLost = g->input.grab && g_pSeatManager->m_seatGrab != g->input.grab;
+            tlog("layeropened", "ns={} kbd={} layer={} state={} held={} grab_lost={}", ls->m_namespace, static_cast<int>(ls->m_keyboardInteractivity), ls->m_layer,
+                 stateName(g->state), g->input.held ? 1 : 0, grabLost ? 1 : 0);
+            if (g->state == EState::CLOSED)
+                return;
+            if (ls->m_namespace == kQmlLayer) {
+                cancelNow(false, "qml overlay opened");
+                return;
+            }
+            // IN-01: a launcher, menu or prompt taking the keyboard (its map already ended our
+            // grab: CLayerSurface::onMap calls setGrab(nullptr)). Input is no longer ours, so the
+            // overview goes; re-taking the grab would steal the keyboard from the layer.
+            if (openish() && g->input.held && (ls->m_keyboardInteractivity != 0 || grabLost))
+                cancelNow(false, "keyboard layer opened");
         }
     }
 }

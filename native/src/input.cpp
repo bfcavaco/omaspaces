@@ -194,7 +194,7 @@ OMASPACES_NS {
                             guarded("repeat", [&] { onRepeat(self); });
                     },
                     nullptr);
-                g_pEventLoopManager->addTimer(in.repeat);
+                hooks::addTimer(in.repeat);
             }
             in.repeatCode = code;
             in.repeatKb   = kb;
@@ -328,13 +328,18 @@ OMASPACES_NS {
             }
         }
 
+        void leaveAfterRelease();
+
         void onButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) {
             auto&      in      = g->input;
             const bool pressed = e.state == WL_POINTER_BUTTON_STATE_PRESSED;
             if (!pressed) {
                 // A release goes where its press went, also after the close.
-                if (!takenErase(e.button))
+                if (!takenErase(e.button)) {
+                    if (in.leaveHeld && in.held)
+                        leaveAfterRelease(); // a press of before the open: the leave follows (leaveClients())
                     return;
+                }
                 info.cancelled = true;
                 ++in.buttons;
                 std::optional<SPress> press;
@@ -360,8 +365,20 @@ OMASPACES_NS {
                 }
                 return;
             }
-            if (!in.held || locked())
+            if (locked())
                 return;
+            if (!in.held) {
+                // CLOSING after a commit, keys already released (IN-02): the picture is not the
+                // desktop yet, so a click (a double-click's second) reaches nobody, as under QML's
+                // overlay. Not once someone else took the seat (a launcher mapped meanwhile).
+                if (!in.closingGuard || !in.grab || g_pSeatManager->m_seatGrab != in.grab)
+                    return;
+                info.cancelled = true;
+                ++in.buttons;
+                takenAdd(e.button);
+                tlog("button", "button={} state=pressed action=none closing=1 state={}", e.button, stateName(g->state));
+                return;
+            }
             info.cancelled = true;
             ++in.buttons;
             takenAdd(e.button);
@@ -401,90 +418,260 @@ OMASPACES_NS {
             else
                 Desktop::focusState()->rawWindowFocus(nullptr, Desktop::FOCUS_REASON_OTHER);
         }
+
+        // ---------------------------------------------------------------- seat
+
+        bool grabIsOurs() {
+            const auto& in = g->input;
+            return in.grab && g_pSeatManager->m_seatGrab == in.grab;
+        }
+
+        // An empty pointer grab of ours: no surface accepts the pointer (F22). setGrab() ends a
+        // client's grab first (a grabbing popup is dismissed, its refocus runs as stock).
+        void setOurGrab() {
+            auto& in           = g->input;
+            in.grab            = makeShared<CSeatGrab>();
+            in.grab->m_pointer = true;
+            g_pSeatManager->setGrab(in.grab);
+            in.lastGrab = in.grab;
+            ++g->hooks.grabsSet;
+        }
+
+        // Our grab out of the seat. With refocus the stock setGrab(nullptr), whose refocus()
+        // moves the keyboard to the window under the pointer under follow_mouse 1 (only for the
+        // lock screen now); without it the grab is just taken out (it has no end callback) and
+        // the caller gives the focus back.
+        void endOurGrab(bool refocus) {
+            auto& in = g->input;
+            if (grabIsOurs()) {
+                if (refocus)
+                    g_pSeatManager->setGrab(nullptr);
+                else
+                    g_pSeatManager->m_seatGrab.reset();
+                ++g->hooks.grabsEnded;
+            }
+            in.grab.reset();
+        }
+
+        void leavePointer() {
+            if (!g_pSeatManager->m_state.pointerFocus.lock())
+                return;
+            g_pSeatManager->setPointerFocus(nullptr, Vector2D{});
+            ++g->input.ptrLeaves;
+        }
+
+        // O21, O22 at open: the focused client's keyboard and the pointer's client get a leave.
+        // Seat level only: Hyprland's focused window does not change. A button that went down
+        // before the open (Hyprland holds it) keeps the pointer's client until its release
+        // (input.hpp): the leave then follows that release.
+        void leaveClients() {
+            auto& in = g->input;
+            if (g_pSeatManager->m_state.keyboardFocus.lock()) {
+                g_pSeatManager->setKeyboardFocus(nullptr);
+                ++in.kbLeaves;
+            }
+            if (g_pInputManager->hasHeldButtons() && g_pSeatManager->m_state.pointerFocus.lock()) {
+                if (!in.leaveHeld)
+                    ++in.leavesHeld;
+                in.leaveHeld = true;
+                return;
+            }
+            leavePointer();
+        }
+
+        // A release of a button pressed before the open went through (to its client): the held
+        // leave, once Hyprland has seen it, unless another such button is still down.
+        void leaveAfterRelease() {
+            auto& in = g->input;
+            if (in.leaveLater)
+                return;
+            in.leaveLater = hooks::doLater([] {
+                guarded("leave", [] {
+                    if (!g)
+                        return;
+                    auto& in = g->input;
+                    in.leaveLater.reset(); // it ran: nothing pending
+                    if (!in.held || !in.leaveHeld || locked() || g_pInputManager->hasHeldButtons())
+                        return;
+                    in.leaveHeld = false;
+                    leavePointer();
+                    tlog("input", "pointer_leave=after_release ptr_leaves={}", in.ptrLeaves);
+                });
+            });
+        }
+
+        // The keyboard back on Hyprland's focused surface (we sent a leave at open, and a grab
+        // may have held a focus change back). fix: fixFocus() first, which focuses through
+        // Hyprland (only without a grab of ours). Never while locked.
+        void restoreKeyboard(bool fix, const char* why) {
+            if (locked())
+                return;
+            if (fix)
+                fixFocus();
+            const auto             w    = Desktop::focusState()->window();
+            SP<CWLSurfaceResource> want = Desktop::focusState()->surface();
+            if (w) {
+                if (!w->mapped() || !w->m_workspace || !w->m_workspace->visible())
+                    return;
+                if (!want)
+                    want = w->resource();
+            }
+            if (!want || g_pSeatManager->m_state.keyboardFocus.lock() == want)
+                return;
+            g_pSeatManager->setKeyboardFocus(want);
+            ++g->input.kbRestores;
+            tlog("input", "keyboard=restored why={} window={}", why, w ? 1 : 0);
+        }
+
+        // The pointer back on the surface under it, never moving the keyboard (pointer only).
+        void refocusPointer() {
+            if (locked())
+                return;
+            g_pInputManager->refocusPointer();
+            ++g->input.ptrRefocuses;
+        }
+
+        // Remove the key handler (its owned keys stay owned: their releases still reach it).
+        bool releaseKeys() {
+            auto& in = g->input;
+            in.releaseLater.reset();
+            stopRepeat();
+            in.press.reset(); // its release is still cancelled (taken), but commits nothing
+            in.leaveHeld = false; // no leave to send any more: the pointer goes back below
+            in.leaveLater.reset();
+            if (!in.held)
+                return false;
+            in.held = false; // first: the focus changes below must not be cancelled by our own listeners
+            if (in.keys) {
+                g_pSeatManager->m_keyboardEventHandlers.remove(in.keys);
+                ++g->hooks.handlerRemoves;
+            }
+            ++in.releases;
+            return true;
+        }
     }
 
     namespace input {
         void init() {
             auto& ev = Event::bus()->m_events.input;
             auto& L  = g->listeners;
-            L.emplace_back(ev.keyboard.key.listen([](const IKeyboard::SKeyEvent& e, Event::SCallbackInfo&) {
+            L.emplace_back(hooks::listener(ev.keyboard.key.listen([](const IKeyboard::SKeyEvent& e, Event::SCallbackInfo&) {
                 if (g)
                     guarded("keytime", [&] { onKeyBus(e); });
-            }));
-            L.emplace_back(ev.mouse.move.listen([](const Vector2D&, Event::SCallbackInfo& info) {
+            })));
+            L.emplace_back(hooks::listener(ev.mouse.move.listen([](const Vector2D&, Event::SCallbackInfo& info) {
                 if (g)
                     guarded("move", [&] { onMove(info); });
-            }));
-            L.emplace_back(ev.mouse.button.listen([](const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) {
+            })));
+            L.emplace_back(hooks::listener(ev.mouse.button.listen([](const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) {
                 if (g)
                     guarded("button", [&] { onButton(e, info); });
-            }));
-            L.emplace_back(ev.mouse.axis.listen([](const IPointer::SAxisEvent&, Event::SCallbackInfo& info) {
+            })));
+            L.emplace_back(hooks::listener(ev.mouse.axis.listen([](const IPointer::SAxisEvent&, Event::SCallbackInfo& info) {
                 if (g)
                     guarded("axis", [&] { onAxis(info); });
-            }));
+            })));
             g->input.keys = makeShared<COverviewKeys>();
         }
 
         void take() {
             auto& in = g->input;
-            in.releaseLater.reset(); // a reversal cancels a pending release
+            in.releaseLater.reset(); // a reversal cancels a pending release...
+            ++in.releaseGen;         // ...also one already in the running idle batch (removeDoLater cannot reach it)
             in.anchor        = pointerPos(); // the 2 px hover rule counts from here
             const bool again = in.held;
             if (!in.held) {
                 if (!in.keys)
                     in.keys = makeShared<COverviewKeys>();
                 g_pSeatManager->m_keyboardEventHandlers.push(in.keys);
+                ++g->hooks.handlerPushes;
                 in.held = true;
                 ++in.takes;
             }
-            // Also on a reversal: a commit dropped the pointer grab before its switch (and a
-            // client's popup grab may have replaced ours).
-            if (!in.grab || g_pSeatManager->m_seatGrab != in.grab) {
-                in.grab            = makeShared<CSeatGrab>();
-                in.grab->m_pointer = true; // no surfaces: nothing accepts the pointer (F22)
-                g_pSeatManager->setGrab(in.grab);
-            }
-            g_pInputManager->unconstrainMouse();
-            tlog("input", "take=1 again={} grab={}", again ? 1 : 0, g_pSeatManager->m_seatGrab == in.grab ? 1 : 0);
+            in.closingGuard = false; // a reversal: the grab is the open one again
+            // Also on a reversal: a commit took the grab out before its switch (and a client's
+            // popup grab may have replaced ours).
+            if (!grabIsOurs())
+                setOurGrab();
+            g_pInputManager->unconstrainMouse(); // first: a locked pointer would keep its focus
+            leaveClients();
+            tlog("input", "take=1 again={} grab={} kbd_leaves={} ptr_leaves={}", again ? 1 : 0, grabIsOurs() ? 1 : 0, in.kbLeaves, in.ptrLeaves);
         }
 
         void dropPointerGrab() {
+            endOurGrab(/*refocus=*/false);
+        }
+
+        void guardClosing() {
             auto& in = g->input;
-            if (in.grab && g_pSeatManager->m_seatGrab == in.grab)
-                g_pSeatManager->setGrab(nullptr); // refocuses
-            in.grab.reset();
+            if (locked())
+                return;
+            if (!grabIsOurs())
+                setOurGrab();
+            in.closingGuard = true;
+            tlog("input", "guard=1 grab={}", grabIsOurs() ? 1 : 0);
         }
 
         void releaseNow() {
-            auto& in = g->input;
-            in.releaseLater.reset();
-            stopRepeat();
-            in.press.reset(); // its release is still cancelled (taken), but commits nothing
-            if (!in.held)
+            auto&      in    = g->input;
+            const bool keys  = releaseKeys();
+            const bool guard = std::exchange(in.closingGuard, false);
+            const bool grab  = grabIsOurs();
+            if (!keys && !guard && !in.grab)
                 return;
-            in.held = false; // first: the refocus below must not be cancelled by our own listeners
-            if (in.keys)
-                g_pSeatManager->m_keyboardEventHandlers.remove(in.keys);
-            // While Hyprland shuts down (an unload from its cleanup) the grab is left to die with
-            // the seat: removing it would refocus into a half torn-down desktop.
             const bool shuttingDown = g_pCompositor && g_pCompositor->m_isShuttingDown;
-            if (!shuttingDown) {
-                dropPointerGrab();
-                if (!locked()) // the lock screen owns the focus now
-                    fixFocus();
+            if (shuttingDown)
+                endOurGrab(false); // no focus work in a half torn-down desktop
+            else if (locked())
+                endOurGrab(true); // the lock screen owns the focus: the stock refocus
+            else {
+                endOurGrab(false);
+                restoreKeyboard(/*fix=*/true, "release");
+                refocusPointer();
             }
-            ++in.releases;
-            tlog("input", "take=0");
+            tlog("input", "take=0 keys={} guard={} grab={}", keys ? 1 : 0, guard ? 1 : 0, grab ? 1 : 0);
         }
 
         void releaseLater() {
-            g->input.releaseLater = g_pEventLoopManager->doLaterLock([] {
-                guarded("release", [] {
-                    if (g)
+            const uint64_t gen    = ++g->input.releaseGen;
+            g->input.releaseLater = hooks::doLater([gen] {
+                guarded("release", [gen] {
+                    if (!g)
+                        return;
+                    g->input.releaseLater.reset(); // it ran: nothing pending
+                    if (g->input.releaseGen != gen || openish()) {
+                        tlog("input", "release=stale gen={} now={} state={}", gen, g->input.releaseGen, stateName(g->state));
+                        return;
+                    }
+                    if (g->state == EState::CLOSING && g->input.closingGuard) {
+                        // After a commit: the keys now, the guard grab at CLOSED.
+                        if (releaseKeys()) {
+                            restoreKeyboard(/*fix=*/false, "keys");
+                            tlog("input", "take=0 keys=1 guard_kept=1");
+                        }
+                    } else
                         releaseNow();
                 });
             });
+        }
+
+        void closedFocus() {
+            auto& in = g->input;
+            if (in.held) { // never expected at CLOSED: release everything
+                releaseNow();
+                return;
+            }
+            const bool guard = std::exchange(in.closingGuard, false);
+            if (in.grab) {
+                const bool shuttingDown = g_pCompositor && g_pCompositor->m_isShuttingDown;
+                endOurGrab(!shuttingDown && locked());
+            }
+            if (g_pCompositor && g_pCompositor->m_isShuttingDown)
+                return;
+            restoreKeyboard(/*fix=*/true, guard ? "guard" : "closed");
+            refocusPointer();
+            if (guard)
+                tlog("input", "guard=0");
         }
 
         void exit() noexcept {
@@ -494,10 +681,8 @@ OMASPACES_NS {
                 releaseNow();
                 auto& in = g->input;
                 in.releaseLater.reset();
-                if (in.repeat) {
-                    g_pEventLoopManager->removeTimer(in.repeat);
-                    in.repeat.reset();
-                }
+                in.leaveLater.reset();
+                hooks::removeTimer(in.repeat);
                 // in.keys dies with the state: the stack then swallows the releases of keys we
                 // still own (its weak reference is gone), so clients stay balanced.
             } catch (...) {}
@@ -510,7 +695,15 @@ OMASPACES_NS {
                 for (size_t layer = 2; layer <= 3; ++layer)
                     for (const auto& ref : m->m_layerSurfaceLayers[layer]) {
                         const auto ls = ref.lock();
-                        if (ls && ls->mapped() && ls->m_geometry.containsPoint(global)) // global layout box
+                        if (!ls || !ls->mapped() || !ls->m_geometry.containsPoint(global)) // global layout box first
+                            continue;
+                        // then the surface's input region (and its subsurfaces'), as Hyprland's
+                        // own pointer focus does: the notifications layer covers a whole side of
+                        // the output but takes input only on its cards
+                        const auto surf = ls->resource();
+                        if (!surf)
+                            continue;
+                        if (surf->at(global - ls->m_geometry.pos(), /*allowsInput=*/true).first)
                             return true;
                     }
             }
@@ -530,11 +723,14 @@ OMASPACES_NS {
                 if (k.handler && in.keys && k.handler.get() == in.keys.get())
                     ++ownedOurs;
             std::string out = std::format("input held={} takes={} releases={} stack_handlers={} ours_in_stack={} owned_keys={} owned_by_us={} seat_grab={} our_grab={} "
-                                          "keys_stamped={} keys_taken={} keys_acted={} repeats={} owned_releases={} moves={} buttons={} axes={} hovers={} clicks={} "
-                                          "taken_buttons={} focus_fixes={}\n",
+                                          "closing_guard={} release_pending={} keys_stamped={} keys_taken={} keys_acted={} repeats={} owned_releases={} moves={} buttons={} "
+                                          "axes={} hovers={} clicks={} taken_buttons={} focus_fixes={} kbd_leaves={} ptr_leaves={} kbd_restores={} ptr_refocuses={} "
+                                          "kbd_focus={} ptr_focus={} leave_held={} leaves_held={}\n",
                                           in.held ? 1 : 0, in.takes, in.releases, handlers.size(), ours, owned.size(), ownedOurs, g_pSeatManager->m_seatGrab ? 1 : 0,
-                                          in.grab && g_pSeatManager->m_seatGrab == in.grab ? 1 : 0, in.keysStamped, in.keysTaken, in.keysActed, in.repeats, in.releasesOwned,
-                                          in.moves, in.buttons, in.axes, in.hovers, in.clicks, in.nTaken, in.focusFixes);
+                                          grabIsOurs() ? 1 : 0, in.closingGuard ? 1 : 0, in.releaseLater ? 1 : 0, in.keysStamped, in.keysTaken, in.keysActed, in.repeats,
+                                          in.releasesOwned, in.moves, in.buttons, in.axes, in.hovers, in.clicks, in.nTaken, in.focusFixes, in.kbLeaves, in.ptrLeaves,
+                                          in.kbRestores, in.ptrRefocuses, g_pSeatManager->m_state.keyboardFocus.lock() ? 1 : 0,
+                                          g_pSeatManager->m_state.pointerFocus.lock() ? 1 : 0, in.leaveHeld ? 1 : 0, in.leavesHeld);
             for (const auto& m : State::monitorState()->monitors()) {
                 if (!m)
                     continue;

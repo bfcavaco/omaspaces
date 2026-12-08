@@ -2,6 +2,7 @@
 #include "guard.hpp"
 #include "compat.hpp"
 #include "actions.hpp"
+#include "render.hpp"
 
 OMASPACES_NS {
     SState* g = nullptr;
@@ -17,21 +18,42 @@ OMASPACES_NS {
             return g->animsOn ? ms : 0.F;
         }
 
-        void enter(EState s, bool announce) {
+        // The arrow over the overview, in the lowest override group (IN-06): Hyprland's kill mode
+        // and drag cursors (CURSOR_OVERRIDE_SPECIAL_ACTION) win over it and are never unset by
+        // us. A window-edge resize cursor left from before the open would win too; it goes, and
+        // the pointer refocus at the close re-evaluates it.
+        void announceOpen() {
+            Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE);
+            Pointer::Cursor::overrideController->setOverride("default", Pointer::Cursor::CURSOR_OVERRIDE_UNKNOWN);
+            compat::announceOpened();
+        }
+
+        // The full-size wallpaper of a selected tile that is not its monitor's active one (that one
+        // shows the live wallpaper layer): the likely target of a close with a switch, as QML's
+        // fullWallpaper. Decoded off the main thread; the quarter-size texture stands in until then.
+        void wantFullFor(const SSelection& s) {
+            if (!s.shown || s.workspace <= 0)
+                return;
+            const auto mon = monitorById(s.monitor);
+            if (!mon)
+                return;
+            if (mon->m_activeWorkspace)
+                if (const auto id = mon->m_activeWorkspace->numberedID(); id && *id == s.workspace)
+                    return;
+            g->assets.wantFull(mon, s.workspace);
+        }
+
+        void enter(EState s) {
             const EState from = g->state;
             g->state          = s;
             ++g->serial;
-            tlog("state", "from={} to={} serial={} announce={}", stateName(from), stateName(s), g->serial, announce ? 1 : 0);
-            if (announce) {
-                Pointer::Cursor::overrideController->setOverride("default", Pointer::Cursor::CURSOR_OVERRIDE_SPECIAL_ACTION);
-                compat::announceOpened();
-            }
+            tlog("state", "from={} to={} serial={}", stateName(from), stateName(s), g->serial);
         }
 
         // From tick() (inside RENDER_BEGIN) the side effects wait for the next idle; a toggle that
         // comes first drops them. The state is CLOSED at once either way, so nothing more is drawn.
         void finish(bool inlineEffects) {
-            enter(EState::CLOSED, false);
+            enter(EState::CLOSED);
             g->closedAt      = Time::steadyNow();
             g->closedPending = true;
             g->closedLater.reset();
@@ -41,9 +63,12 @@ OMASPACES_NS {
                 closedSideEffects();
                 return;
             }
-            g->closedLater = g_pEventLoopManager->doLaterLock([] {
+            g->closedLater = hooks::doLater([] {
                 guarded("closed", [] {
-                    if (g && g->closedPending && g->state == EState::CLOSED)
+                    if (!g)
+                        return;
+                    g->closedLater.reset(); // it ran: nothing pending
+                    if (g->closedPending && g->state == EState::CLOSED)
                         closedSideEffects();
                 });
             });
@@ -64,7 +89,7 @@ OMASPACES_NS {
             g->framesSinceOpen = 0;
             if (!g->watchdog) {
                 g->watchdog = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) { guarded("watchdog", [] { onWatchdog(); }); }, nullptr);
-                g_pEventLoopManager->addTimer(g->watchdog);
+                hooks::addTimer(g->watchdog);
             }
             g->watchdog->updateTimeout(std::chrono::milliseconds(100));
         }
@@ -183,6 +208,10 @@ OMASPACES_NS {
         return guardedOr("toggle", false, [&]() -> bool {
             if (!g)
                 return false;
+            if (g->unloading) { // a Lua handler of the unload's closed announce (LT-01)
+                tlog("toggle", "source={} declined=unloading state={}", source, stateName(g->state));
+                return false;
+            }
             const auto now = Time::steadyNow();
             const auto t0  = keyAnchor(now);
             // Only an open (from CLOSED, or a reversal of CLOSING) is declined: a close always
@@ -232,11 +261,17 @@ OMASPACES_NS {
                         f.postsWithoutDraw = 0;
                         f.grey = SAnim{.from = 0, .to = m->m_id == g->sel.monitor ? 0.F : 1.F, .durMs = dur(kGreyMs), .start = t0, .kind = ECurve::OUT_CUBIC};
                     }
+                    // The state first (LT-02, IN-03): a throw in what follows then cancels as any
+                    // other (fault -> cancelNow, which releases what take() took). The announce
+                    // stays last: its Lua handlers may toggle again, and must see a whole open.
+                    enter(EState::OPENING);
                     actions::warpRunningSlides();
                     input::take();
                     live::wake(now);
+                    render::quietClosingWindows(); // a window closed just before still fades out (T7)
                     armWatchdog();
-                    enter(EState::OPENING, /*announce=*/!resumed);
+                    if (!resumed)
+                        announceOpen();
                     break;
                 }
                 case EState::OPENING:
@@ -254,9 +289,9 @@ OMASPACES_NS {
                     g->others.retarget(1, t0, dur(kOthersInMs), ECurve::OUT_CUBIC);
                     g->coverUntil.reset();
                     retargetGreys(t0, dur(kGreyMs), false);
+                    enter(EState::OPENING);
                     input::take(); // also cancels a pending release
                     live::wake(now);
-                    enter(EState::OPENING, /*announce=*/false);
                     break;
                 case EState::CANCELLED: return true;
             }
@@ -272,7 +307,7 @@ OMASPACES_NS {
         g->decor.retarget(0, t0, dur(kDecorOutMs), ECurve::OUT_CUBIC);
         retargetGreys(t0, g->zoom.durMs, true);
         input::releaseLater(); // never inside the handler stack's dispatch (A.6)
-        enter(EState::CLOSING, /*announce=*/false); // the pump stops (§7.5)
+        enter(EState::CLOSING); // the pump stops (§7.5)
     }
 
     void closeOverview(const char* why) {
@@ -294,7 +329,8 @@ OMASPACES_NS {
         const auto before = activePerMonitor();
         // The pointer grab goes now (the key handler waits for the deferred release): a seat grab
         // refuses keyboard focus to every surface it does not hold, so the switch below could not
-        // focus the target's window. Our mouse listeners still cancel motion until the release.
+        // focus the target's window. Taken out without a refocus: nothing focuses the window
+        // under the pointer first. Our mouse listeners still cancel motion until the release.
         input::dropPointerGrab();
         g->big            = before;
         g->big[s.monitor] = s.workspace;
@@ -303,6 +339,8 @@ OMASPACES_NS {
         beginClose(t0);
         const int  anim     = actions::wsAnimMs();
         const bool switched = actions::switchTo(s.monitor, s.workspace);
+        // The keyboard has followed the switch; clicks stay ours until CLOSED (IN-02).
+        input::guardClosing();
         // Close onto what every monitor really shows now (a workspace rule can put a new
         // workspace on another monitor); the M1 cover (§9.4) holds every monitor that changed.
         const auto after = activePerMonitor();
@@ -312,6 +350,9 @@ OMASPACES_NS {
                 g->switched.insert(mon);
         if (!g->switched.empty())
             g->coverUntil = now + std::chrono::milliseconds(anim + 30);
+        for (const MONITORID m : g->switched) // the growing tile and the cover show these (§9.4)
+            if (const auto it = after.find(m); it != after.end())
+                g->assets.wantFull(monitorById(m), it->second);
         tlog("commit", "mon={} ws={} switched={} monitors_switched={} cover_ms={}", s.monitor, s.workspace, switched ? 1 : 0, g->switched.size(),
              g->coverUntil ? msBetween(now, *g->coverUntil) : 0.F);
         damageAll();
@@ -334,8 +375,24 @@ OMASPACES_NS {
         g->sel              = s;
         if (old != s.monitor)
             retargetGreys(t, dur(kGreyMs), false);
+        wantFullFor(s); // the likely target of a close with a switch: its full-size wallpaper
         tlog("select", "mon={} ws={} index={} shown={}", s.monitor, s.workspace, s.lastIndex, s.shown ? 1 : 0);
         damageAll();
+    }
+
+    void followActive(const PHLWORKSPACE& ws) {
+        if (!openish() || !ws)
+            return;
+        const auto id  = ws->numberedID();
+        const auto mon = ws->m_monitor.lock();
+        if (!id || *id <= 0 || !mon || mon->m_activeWorkspace != ws || Desktop::focusState()->monitor() != mon)
+            return;
+        // As QML picks the selection at its open: the focused monitor's active tile, shown.
+        const auto s = actions::resolve(SSelection{.monitor = mon->m_id, .workspace = *id, .lastIndex = 0, .shown = true});
+        if (!s || s->monitor != mon->m_id || s->workspace != *id)
+            return; // not a tile of that monitor's board
+        tlog("follow", "mon={} ws={} from_mon={} from_ws={}", s->monitor, s->workspace, g->sel.monitor, g->sel.workspace);
+        select(*s, Time::steadyNow());
     }
 
     void onMonitorAdded(const PHLMONITOR& mon) {
@@ -388,8 +445,15 @@ OMASPACES_NS {
     }
 
     void tick(Time::steady_tp t) {
+        // IN-01 backstop: someone replaced or removed our empty pointer grab while open (a layer
+        // turning keyboard-exclusive on a commit has no layer.opened). Without it the input is
+        // no longer ours: titlebars.so would act on clicks through the tiles.
+        if (openish() && g->input.held && g->input.grab && g_pSeatManager->m_seatGrab != g->input.grab) {
+            cancelNow(false, "seat grab replaced");
+            return;
+        }
         if (g->state == EState::OPENING && g->zoom.done(t)) {
-            enter(EState::OPEN, false);
+            enter(EState::OPEN);
             g->decor.retarget(1, t, dur(kDecorInMs), ECurve::OUT_CUBIC);
         } else if (g->state == EState::CLOSING && g->zoom.done(t) && (!g->coverUntil || t >= *g->coverUntil))
             finish(/*inlineEffects=*/false);
@@ -397,20 +461,39 @@ OMASPACES_NS {
 
     void closedSideEffects() {
         g->closedPending = false;
-        live::handBack();
-        Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_SPECIAL_ACTION);
-        if (g->announced)
-            compat::announceClosed();
-        g_pInputManager->simulateMouseMovement();
+        // Step by step (LT-02): a throw in one must not skip the others (fault() cannot redo
+        // them at CLOSED).
+        guarded("closed handback", [] { live::handBack(); });
+        guarded("closed focus", [] { input::closedFocus(); }); // the closing guard ends, focus back
+        guarded("closed cursor", [] { Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_UNKNOWN); });
+        guarded("closed announce", [] {
+            if (g && g->announced)
+                compat::announceClosed();
+        });
+        if (!g)
+            return;
         damageAll();
         tlog("closed", "serial={}", g->serial);
     }
 
     void cancelNow(bool inlineCtx, const char* why) {
-        if (!g || g->state == EState::CLOSED)
+        if (!g)
             return;
+        if (g->state == EState::CLOSED) {
+            // IN-03: input taken at CLOSED is a half-done open (a throw between take() and the
+            // rest of the open) or a closing guard left over: give it back, or every unbound
+            // key, click and motion stays ours.
+            if (g->input.held || g->input.closingGuard || g->input.grab) {
+                tlog("cancel", "why={} inline={} closed_held=1", why ? why : "?", inlineCtx ? 1 : 0);
+                if (inlineCtx)
+                    input::releaseNow();
+                else if (!g->input.releaseLater)
+                    input::releaseLater();
+            }
+            return;
+        }
         tlog("cancel", "why={} inline={}", why ? why : "?", inlineCtx ? 1 : 0);
-        enter(EState::CANCELLED, false);
+        enter(EState::CANCELLED);
         if (inlineCtx)
             input::releaseNow();
         else

@@ -48,12 +48,13 @@ OMASPACES_NS {
         void writeCleanExit() {
             if (g->diag.cleanExitWritten)
                 return;
-            const char* sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-            if (appendStateFile("clean-exit", std::format("{} {}\n", OMASPACES_BUILD_ID, sig && *sig ? sig : "?")))
+            if (appendStateFile("clean-exit", std::format("{} {}\n", OMASPACES_BUILD_ID, g->diag.sig)))
                 g->diag.cleanExitWritten = true;
         }
 
         void init() {
+            if (const char* sig = getenv("HYPRLAND_INSTANCE_SIGNATURE"); sig && *sig)
+                g->diag.sig = sig;
             diagInit();
             optionsRegister(g->handle, g->opt);
             // One instance: the custom event exists while a build of ours is loaded (§5.4).
@@ -62,18 +63,18 @@ OMASPACES_NS {
             compat::registerCommands();
             refreshSettings();
 
-            auto& ev = Event::bus()->m_events;
-            auto& L  = g->listeners;
-            L.emplace_back(ev.render.stage.listen([](const Event::SRenderStageEvent& e) { render::onStage(e); }));
-            L.emplace_back(g_pSessionLockManager->m_events.lock.listen([] { // synchronous: keys must reach the lock surface
+            auto&      ev  = Event::bus()->m_events;
+            const auto add = [](CHyprSignalListener l) { g->listeners.emplace_back(hooks::listener(std::move(l))); };
+            add(ev.render.stage.listen([](const Event::SRenderStageEvent& e) { render::onStage(e); }));
+            add(g_pSessionLockManager->m_events.lock.listen([] { // synchronous: keys must reach the lock surface
                 if (g)
                     guarded("lock", [] { cancelNow(true, "session locked"); });
             }));
-            L.emplace_back(ev.layer.opened.listen([](const PHLLS& ls) {
+            add(ev.layer.opened.listen([](const PHLLS& ls) {
                 if (g)
                     guarded("layer opened", [&] { compat::onLayerOpened(ls); });
             }));
-            L.emplace_back(ev.monitor.added.listen([](const PHLMONITOR& m) {
+            add(ev.monitor.added.listen([](const PHLMONITOR& m) {
                 if (g)
                     guarded("monitor added", [&] {
                         render::attachMonitor(m);
@@ -81,32 +82,43 @@ OMASPACES_NS {
                         g->assets.request("monitor added");
                     });
             }));
-            L.emplace_back(ev.monitor.preRemoved.listen([](const PHLMONITOR& m) {
+            add(ev.monitor.preRemoved.listen([](const PHLMONITOR& m) {
                 if (g)
                     guarded("monitor preRemoved", [&] { render::detachMonitor(m); });
             }));
-            L.emplace_back(ev.monitor.removed.listen([](const PHLMONITOR& m) {
+            add(ev.monitor.removed.listen([](const PHLMONITOR& m) {
                 if (g)
                     guarded("monitor removed", [&] { render::detachMonitor(m); });
             }));
             // Hyprland re-runs updateSuspendedStates inside these (F26); live::reassert answers in the same call.
-            L.emplace_back(ev.workspace.active.listen([](const PHLWORKSPACE&) {
-                if (g)
-                    guarded("reassert", [] { live::reassert("workspace.active"); });
+            add(ev.workspace.active.listen([](const PHLWORKSPACE& ws) {
+                if (!g)
+                    return;
+                guarded("reassert", [] { live::reassert("workspace.active"); });
+                guarded("follow", [&] { followActive(ws); }); // a bind's switch moves the selection (gap c)
             }));
-            L.emplace_back(ev.workspace.specialActive.listen([](const PHLWORKSPACE&, const PHLMONITOR&) {
+            add(ev.workspace.specialActive.listen([](const PHLWORKSPACE&, const PHLMONITOR&) {
                 if (g)
                     guarded("reassert", [] { live::reassert("workspace.specialActive"); });
             }));
-            L.emplace_back(ev.workspace.moveToMonitor.listen([](const PHLWORKSPACE&, const PHLMONITOR&) {
+            add(ev.workspace.moveToMonitor.listen([](const PHLWORKSPACE&, const PHLMONITOR&) {
                 if (g)
                     guarded("reassert", [] { live::reassert("workspace.moveToMonitor"); });
             }));
-            L.emplace_back(ev.window.moveToWorkspace.listen([](const PHLWINDOW&, const PHLWORKSPACE&) {
+            add(ev.window.moveToWorkspace.listen([](const PHLWINDOW&, const PHLWORKSPACE&) {
                 if (g)
                     guarded("reassert", [] { live::reassert("window.moveToWorkspace"); });
             }));
-            L.emplace_back(ev.config.reloaded.listen([] {
+            // A window fading out while the tiles draw: no wobble question about it (render.hpp, T7).
+            add(ev.window.close.listen([](const PHLWINDOW& w) {
+                if (g)
+                    guarded("window close", [&] { render::onWindowClose(w); });
+            }));
+            add(ev.window.open.listen([](const PHLWINDOW& w) {
+                if (g)
+                    guarded("window open", [&] { render::onWindowOpen(w); });
+            }));
+            add(ev.config.reloaded.listen([] {
                 if (g)
                     guarded("config reloaded", [] {
                         compat::reregisterEvent();
@@ -114,7 +126,7 @@ OMASPACES_NS {
                         g->assets.request("config reloaded");
                     });
             }));
-            L.emplace_back(ev.exit.listen([] {
+            add(ev.exit.listen([] {
                 if (g)
                     guarded("exit", [] { writeCleanExit(); });
             }));
@@ -127,10 +139,25 @@ OMASPACES_NS {
             tlog("load", "build={} monitors={}", OMASPACES_BUILD_ID, State::monitorState()->monitors().size());
         }
 
+        // The tracked doLaters dropped (each is idempotent to drop).
+        void dropDoLaters() noexcept {
+            try {
+                g->closedLater.reset();
+                g->input.releaseLater.reset();
+                g->input.leaveLater.reset();
+                g->live.reassertLater.reset();
+                g->live.reassertPending = false;
+            } catch (...) {}
+        }
+
         // §10.10, idempotent, never throws.
         void cleanup() noexcept {
             if (!g)
                 return;
+            // First (LT-01): from here on toggle() declines. A Lua handler of the closed announce
+            // below (or of a bus event the release sets off) would otherwise open again after the
+            // input was released: a stale seat grab and woken windows outliving the plugin.
+            g->unloading = true;
             tlog("unload", "state={} announced={} closed_pending={}", stateName(g->state), g->announced ? 1 : 0, g->closedPending ? 1 : 0);
             input::exit(); // 1. key handler, pointer grab, key repeat timer
             try {          // 2. listeners: no more calls into this .so
@@ -138,37 +165,37 @@ OMASPACES_NS {
                 for (auto& [id, f] : g->frames)
                     f.presented.reset();
             } catch (...) {}
-            try { // 3. timers
-                if (g->watchdog) {
-                    g_pEventLoopManager->removeTimer(g->watchdog);
-                    g->watchdog.reset();
-                }
-            } catch (...) {}
-            g->assets.stop(); // 4. join the decoder thread (and remove its timers)
-            try {             // 5. tracked doLaters
-                g->closedLater.reset();
-                g->input.releaseLater.reset();
-                g->live.reassertLater.reset();
-            } catch (...) {}
-            try { // 6. hand the desktop back, unless Hyprland is shutting down
+            hooks::removeTimer(g->watchdog); // 3. timers
+            g->assets.stop();                // 4. join the decoder thread (and remove its timers)
+            dropDoLaters();                  // 5. tracked doLaters
+            try {                            // 6. hand the desktop back, unless Hyprland is shutting down
                 const bool shuttingDown = g_pCompositor && g_pCompositor->m_isShuttingDown;
                 const bool touched      = g->state != EState::CLOSED || g->closedPending || g->announced;
+                // CLOSED before anything a Lua handler can see (the announce below).
+                g->state         = EState::CLOSED;
+                g->closedPending = false;
                 if (!shuttingDown && touched) {
                     live::handBack();
-                    Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_SPECIAL_ACTION);
+                    Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_UNKNOWN);
                     if (g->announced)
                         compat::announceClosed();
                     damageAll();
                 }
-                g->state         = EState::CLOSED;
-                g->closedPending = false;
             } catch (...) {}
+            // Backstop: whatever step 6 set off is undone again (all idempotent).
+            input::exit();
+            hooks::removeTimer(g->watchdog);
+            dropDoLaters();
             compat::unregisterAll();      // 7. event, hyprctl command, Lua functions
             g->assets.releaseTextures();  // 8. textures, on the main thread
+            render::releaseQuieted();     //    the no_wobble properties we set (render.hpp)
             try {                         // 9. clean-exit marker (load.sh's crash-loop guard)
                 writeCleanExit();
             } catch (...) {}
             diagExit();
+            try { // the final counts (gap d): T9 checks that nothing of ours is left registered
+                appendStateFile("unload-counts", std::format("{} {} {}\n", OMASPACES_BUILD_ID, g->diag.sig, hooks::record()));
+            } catch (...) {}
             try { // 10. the state
                 delete g;
             } catch (...) {}

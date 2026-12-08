@@ -137,10 +137,11 @@ OMASPACES_NS {
                 return; // the queued pass is earlier in the idle queue than a new one would be
             (void)src;
             g->live.reassertPending = true;
-            g->live.reassertLater   = g_pEventLoopManager->doLaterLock([] {
+            g->live.reassertLater   = hooks::doLater([] {
                 guarded("reassert later", [] {
                     if (!g)
                         return;
+                    g->live.reassertLater.reset(); // it ran: nothing pending
                     g->live.reassertPending = false;
                     if (!openish() || !liveOn())
                         return;

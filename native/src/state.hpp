@@ -8,6 +8,7 @@
 #include "assets.hpp"
 #include "live.hpp"
 #include "input.hpp"
+#include "hooks.hpp"
 
 OMASPACES_NS {
     enum class EState : uint8_t {
@@ -51,6 +52,7 @@ OMASPACES_NS {
         bool                inFault = false;
         std::set<std::string> once; // logOnce / notifyOnce keys
         bool                cleanExitWritten = false;
+        std::string         sig = "?"; // HYPRLAND_INSTANCE_SIGNATURE at load (gone by the unload at a shutdown)
     };
 
     struct SState {
@@ -70,6 +72,7 @@ OMASPACES_NS {
         std::optional<SKeyStamp>                  lastKey;
         int                                       inside          = 0; // > 0 inside our nested renderer calls
         bool                                      broken          = false;
+        bool                                      unloading       = false; // cleanup() started: toggle() declines (no re-entry from its closed announce)
         bool                                      drawnSinceOpen  = false;
         int                                       framesSinceOpen = 0;
         bool                                      closedPending   = false;
@@ -86,12 +89,14 @@ OMASPACES_NS {
         SP<CEventLoopTimer>                       watchdog;
         std::vector<CHyprSignalListener>          listeners;
         std::unordered_map<MONITORID, SMonFrame>  frames;
+        std::vector<PHLWINDOWREF>                 quieted; // windows whose no_wobble we set for their fade-out (render.hpp)
 
         SOptions                                  opt;
         CAssets                                   assets;
         SLiveState                                live;
         SInputState                               input;
         SDiag                                     diag;
+        SHooks                                    hooks;
 
         // compat
         SP<Event::CEventBus::CCustomEvent>        toggledEvent;
@@ -100,6 +105,7 @@ OMASPACES_NS {
 
         // counters (dump, tests)
         uint64_t                                  toggles = 0, draws = 0, nestedPreBlurs = 0, culledTiles = 0;
+        uint64_t                                  cursorRedraws = 0; // software cursors recorded again over a LAST_MOMENT draw (RR-04)
     };
 
     // The only static of the plugin: created in PLUGIN_INIT, deleted in PLUGIN_EXIT.
@@ -124,6 +130,11 @@ OMASPACES_NS {
     // Move the selection (arrows, Tab, hover), animating the zoom and the greys from t. A
     // selection that is no longer shown (the pointer over empty space) shrinks back.
     void select(const SSelection& s, Time::steady_tp t);
+
+    // Bus workspace.active while OPENING or OPEN: a switch that is not ours (a bind, a client's
+    // activation) on the focused monitor moves the selection to the new active tile, shown, as
+    // QML's open picks it. Our own commit switches in CLOSING, so it never comes here.
+    void followActive(const PHLWORKSPACE& ws);
 
     // Monitor added or removed while not CLOSED (§10.5): the new monitor gets its origin tile and
     // grey; without the selection's monitor, the selection moves to the focused (or first) monitor;

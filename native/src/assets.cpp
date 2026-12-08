@@ -303,6 +303,11 @@ OMASPACES_NS {
             return dst;
         }
 
+        // The monitor's pixel size after its transform (a rotated output is portrait, RR-03), divided by div.
+        std::pair<int, int> pixelSizeOf(const PHLMONITOR& m, int div) {
+            return {std::max(1, static_cast<int>(std::lround(m->m_transformedSize.x / div))), std::max(1, static_cast<int>(std::lround(m->m_transformedSize.y / div)))};
+        }
+
         void boxBlur(std::vector<float>& a, std::vector<float>& tmp, int w, int h, int r) {
             const float inv = 1.F / static_cast<float>(2 * r + 1);
             for (int y = 0; y < h; ++y) { // horizontal, a -> tmp
@@ -385,9 +390,9 @@ OMASPACES_NS {
                 self->updateTimeout(std::chrono::seconds(3));
             });
         }, nullptr);
-        g_pEventLoopManager->addTimer(m_pickupTimer);
-        g_pEventLoopManager->addTimer(m_watchTimer);
-        // Nothing may escape the thread (std::terminate would take Hyprland down): an exception
+        hooks::addTimer(m_pickupTimer);
+        hooks::addTimer(m_watchTimer);
+        // Nothing may escape a thread (std::terminate would take Hyprland down): an exception
         // outside the decoding (which catches its own) restarts the loop.
         m_thread = std::jthread([this](std::stop_token st) {
             while (!st.stop_requested()) {
@@ -402,27 +407,37 @@ OMASPACES_NS {
                 }
             }
         });
+        m_fullThread = std::jthread([this](std::stop_token st) {
+            while (!st.stop_requested()) {
+                try {
+                    fullWorker(st);
+                    return;
+                } catch (...) {
+                    try {
+                        std::lock_guard lk(m_mutex);
+                        m_fullBusy = false;
+                    } catch (...) { return; }
+                }
+            }
+        });
         checkSources(); // records the signature and sends the first request
     }
 
     void CAssets::stop() noexcept {
-        try {
-            if (m_thread.joinable()) {
+        try { // both stop requests first, so the two waits overlap
+            if (m_thread.joinable())
                 m_thread.request_stop();
-                m_cv.notify_all();
+            if (m_fullThread.joinable())
+                m_fullThread.request_stop();
+            m_cv.notify_all();
+            m_fullCv.notify_all();
+            if (m_thread.joinable())
                 m_thread.join();
-            }
+            if (m_fullThread.joinable())
+                m_fullThread.join();
         } catch (...) {}
-        try {
-            if (m_pickupTimer) {
-                g_pEventLoopManager->removeTimer(m_pickupTimer);
-                m_pickupTimer.reset();
-            }
-            if (m_watchTimer) {
-                g_pEventLoopManager->removeTimer(m_watchTimer);
-                m_watchTimer.reset();
-            }
-        } catch (...) {}
+        hooks::removeTimer(m_pickupTimer);
+        hooks::removeTimer(m_watchTimer);
         try {
             std::lock_guard lk(m_mutex);
             if (m_result)
@@ -430,12 +445,19 @@ OMASPACES_NS {
             m_result.reset();
             m_job.reset();
             m_deferred = nullptr;
+            for (auto& d : m_fullDone)
+                if (d.surface)
+                    cairo_surface_destroy(d.surface);
+            m_fullDone.clear();
+            m_fullJobs.clear();
+            m_fullWanted.clear();
         } catch (...) {}
     }
 
     void CAssets::releaseTextures() noexcept {
         try {
             m_textures.clear();
+            m_full.clear();
             m_shadow.reset();
         } catch (...) {}
     }
@@ -459,7 +481,7 @@ OMASPACES_NS {
         for (const auto& m : State::monitorState()->monitors()) {
             if (!m)
                 continue;
-            const std::pair<int, int> sz{std::max(1, static_cast<int>(std::lround(m->m_pixelSize.x / 4))), std::max(1, static_cast<int>(std::lround(m->m_pixelSize.y / 4)))};
+            const auto sz = pixelSizeOf(m, 4);
             if (std::ranges::find(job.sizes, sz) == job.sizes.end())
                 job.sizes.push_back(sz);
         }
@@ -480,22 +502,90 @@ OMASPACES_NS {
 
     void CAssets::pickup() {
         std::optional<SResult> r;
-        bool                   busy = false;
+        bool                   busy = false, fullBusy = false;
         {
             std::lock_guard lk(m_mutex);
             r.swap(m_result);
-            busy = m_busy || m_job.has_value();
+            busy     = m_busy || m_job.has_value();
+            fullBusy = m_fullBusy || !m_fullJobs.empty() || !m_fullDone.empty();
         }
         if (r)
             apply(*r);
-        if (busy) {
+        pickupFull();
+        if (busy || fullBusy) {
+            // A full-size decode is for the next frames (a cover): picked up within one 60 Hz frame.
             if (m_pickupTimer)
-                m_pickupTimer->updateTimeout(std::chrono::milliseconds(50));
+                m_pickupTimer->updateTimeout(std::chrono::milliseconds(fullBusy ? 16 : 50));
         } else if (m_deferred) {
             const char* why = m_deferred;
             m_deferred      = nullptr;
             request(why);
         }
+    }
+
+    void CAssets::pickupFull() {
+        std::vector<SFullDone> done;
+        {
+            std::lock_guard lk(m_mutex);
+            done.swap(m_fullDone);
+        }
+        for (auto& d : done) {
+            const auto want = m_fullWanted.find(d.mon);
+            const bool current = want != m_fullWanted.end() && want->second == d.key;
+            if (!d.error.empty())
+                logOnce(d.error.c_str(), d.error);
+            if (current && d.surface) { // createTexture needs the GL context: main thread only
+                if (auto tex = g_pHyprRenderer->createTexture(d.surface)) {
+                    m_full[d.mon] = SFullTex{d.key, d.id, std::move(tex)}; // the old one of this monitor goes
+                    ++m_fullUploads;
+                }
+            }
+            if (d.surface) {
+                cairo_surface_destroy(d.surface);
+                d.surface = nullptr;
+            }
+            if (current) // uploaded, or failed: not asked for again until the file or the size changes
+                tlog("assets", "full mon={} uploaded={} size={}x{} error={}", d.mon, m_full.contains(d.mon) && m_full[d.mon].key == d.key ? 1 : 0, d.key.w, d.key.h,
+                     d.error.empty() ? 0 : 1);
+            if (current && m_full.contains(d.mon) && m_full[d.mon].key == d.key)
+                m_fullWanted.erase(want);
+        }
+        if (!done.empty() && g && g->state != EState::CLOSED)
+            damageAll();
+    }
+
+    void CAssets::wantFull(const PHLMONITOR& mon, WsNum id) {
+        if (!mon)
+            return;
+        int pi = m_defaultPath;
+        if (const auto it = m_wsPath.find(id); it != m_wsPath.end())
+            pi = it->second;
+        if (pi < 0 || pi >= static_cast<int>(m_paths.size()))
+            return;
+        const auto [w, h] = pixelSizeOf(mon, 1);
+        SFullKey   key{m_paths[pi], m_mtimes[pi], w, h};
+        if (const auto it = m_full.find(mon->m_id); it != m_full.end() && it->second.key == key) {
+            it->second.id = id;
+            return; // there
+        }
+        if (const auto it = m_fullWanted.find(mon->m_id); it != m_fullWanted.end() && it->second == key)
+            return; // on its way (or failed: asked again when the file or the size changes)
+        m_fullWanted[mon->m_id] = key;
+        {
+            std::lock_guard lk(m_mutex);
+            m_fullJobs[mon->m_id] = {std::move(key), id}; // replaces an older request of this monitor
+        }
+        m_fullCv.notify_all();
+        tlog("assets", "full mon={} ws={} want={}x{}", mon->m_id, id, w, h);
+        if (m_pickupTimer)
+            m_pickupTimer->updateTimeout(std::chrono::milliseconds(16));
+    }
+
+    void CAssets::dropMonitor(MONITORID id) {
+        m_full.erase(id);
+        m_fullWanted.erase(id);
+        std::lock_guard lk(m_mutex);
+        m_fullJobs.erase(id);
     }
 
     void CAssets::apply(SResult& r) {
@@ -557,22 +647,27 @@ OMASPACES_NS {
         }
         for (const auto& m : State::monitorState()->monitors()) // a new monitor size needs textures too
             if (m)
-                sig += std::format(";{}x{}", m->m_pixelSize.x, m->m_pixelSize.y);
+                sig += std::format(";{}x{}", m->m_transformedSize.x, m->m_transformedSize.y);
         if (sig == m_sourceSig)
             return;
         m_sourceSig = std::move(sig);
         request("sources");
     }
 
-    SP<Render::ITexture> CAssets::wallpaper(WsNum id, const PHLMONITOR& mon, bool big) {
-        (void)big; // TODO(stage 2): full-size textures for the switch target (§9.4)
+    SP<Render::ITexture> CAssets::wallpaper(WsNum id, const PHLMONITOR& mon, bool full) {
         int pi = m_defaultPath;
         if (const auto it = m_wsPath.find(id); it != m_wsPath.end())
             pi = it->second;
-        if (pi < 0)
+        if (pi < 0 || pi >= static_cast<int>(m_paths.size()))
             return nullptr;
-        const int w = std::max(1, static_cast<int>(std::lround(mon->m_pixelSize.x / 4))), h = std::max(1, static_cast<int>(std::lround(mon->m_pixelSize.y / 4)));
-        const STex* any = nullptr;
+        if (full)
+            if (const auto it = m_full.find(mon->m_id); it != m_full.end() && it->second.tex) {
+                const auto [fw, fh] = pixelSizeOf(mon, 1);
+                if (it->second.key == SFullKey{m_paths[pi], m_mtimes[pi], fw, fh})
+                    return it->second.tex;
+            }
+        const auto [w, h] = pixelSizeOf(mon, 4);
+        const STex* any   = nullptr;
         for (const auto& t : m_textures) {
             if (t.path != pi || !t.tex)
                 continue;
@@ -592,6 +687,9 @@ OMASPACES_NS {
         for (const auto& t : m_textures)
             std::format_to(std::back_inserter(out), "  texture path={} size={}x{}\n", t.path >= 0 && t.path < static_cast<int>(m_paths.size()) ? m_paths[t.path] : std::string{"?"}, t.w,
                            t.h);
+        std::format_to(std::back_inserter(out), "  full textures={} uploads={} wanted={}\n", m_full.size(), m_fullUploads, m_fullWanted.size());
+        for (const auto& [mon, f] : m_full)
+            std::format_to(std::back_inserter(out), "  full mon={} ws={} path={} size={}x{}\n", mon, f.id, f.key.path, f.key.w, f.key.h);
         return out;
     }
 
@@ -695,7 +793,9 @@ OMASPACES_NS {
                     if (missing.empty())
                         continue;
                     Hyprgraphics::CImage img(r.paths[pi]);
-                    const auto           cs = img.success() ? img.cairoSurface() : nullptr;
+                    if (st.stop_requested()) // RR-05: a stop waits for one decode, not for the crops too
+                        break;
+                    const auto cs = img.success() ? img.cairoSurface() : nullptr;
                     if (!cs || !cs->cairo()) {
                         r.errors.push_back(std::format("cannot decode {}: {}", r.paths[pi], img.getError()));
                         continue;
@@ -703,9 +803,12 @@ OMASPACES_NS {
                     const Vector2D isz = cs->size();
                     if (isz.x < 1 || isz.y < 1)
                         continue;
-                    for (const auto& sz : missing)
+                    for (const auto& sz : missing) {
+                        if (st.stop_requested())
+                            break;
                         if (cairo_surface_t* s = cropScaled(cs->cairo(), isz.x, isz.y, sz.first, sz.second))
                             r.pixels.push_back(SPix{static_cast<int>(pi), r.mtimes[pi], sz.first, sz.second, s});
+                    }
                 }
                 if (job.needShadow && !st.stop_requested())
                     r.shadow = makeShadow();
@@ -722,6 +825,42 @@ OMASPACES_NS {
             if (m_result) // an older result nobody picked up yet
                 freeResult(*m_result);
             m_result = std::move(r);
+        }
+    }
+    void CAssets::fullWorker(std::stop_token st) {
+        while (!st.stop_requested()) {
+            SFullDone d;
+            {
+                std::unique_lock lk(m_mutex);
+                if (!m_fullCv.wait(lk, st, [this] { return !m_fullJobs.empty(); }))
+                    return; // stop requested
+                const auto it = m_fullJobs.begin();
+                d.mon         = it->first;
+                d.key         = std::move(it->second.first);
+                d.id          = it->second.second;
+                m_fullJobs.erase(it);
+                m_fullBusy = true;
+            }
+            try {
+                Hyprgraphics::CImage img(d.key.path);
+                if (!st.stop_requested()) { // RR-05: no crop after a stop
+                    const auto cs = img.success() ? img.cairoSurface() : nullptr;
+                    if (!cs || !cs->cairo())
+                        d.error = std::format("cannot decode {}: {}", d.key.path, img.getError());
+                    else if (const Vector2D isz = cs->size(); isz.x >= 1 && isz.y >= 1)
+                        d.surface = cropScaled(cs->cairo(), isz.x, isz.y, d.key.w, d.key.h);
+                }
+            } catch (const std::exception& e) { d.error = std::format("assets full-size worker: {}", e.what()); } catch (...) {
+                d.error = "assets full-size worker: unknown exception";
+            }
+            std::lock_guard lk(m_mutex);
+            m_fullBusy = false;
+            if (st.stop_requested()) {
+                if (d.surface)
+                    cairo_surface_destroy(d.surface);
+                return;
+            }
+            m_fullDone.push_back(std::move(d));
         }
     }
 }

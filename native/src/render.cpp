@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
 #include "access.hpp"
 #include "state.hpp"
 #include "guard.hpp"
@@ -92,7 +93,8 @@ OMASPACES_NS {
             const float    S  = static_cast<float>(tp.box.w / W);
             if (S <= 0.0001F)
                 return;
-            const Vector2D B  = Vector2D{tp.box.x, tp.box.y} / S;
+            const double   SC = mon->m_scale;
+            const Vector2D B  = Vector2D{tp.box.x, tp.box.y} * SC / S; // the hints apply to pixel boxes: (p_px + B) * S (RR-02)
             const auto     WS = tp.ws.lock();
             const auto     WM = WS ? WS->m_monitor.lock() : nullptr;
             const Vector2D D  = WM ? WM->m_position - mon->m_position : Vector2D{}; // 0 on its own board (§7.3)
@@ -107,7 +109,7 @@ OMASPACES_NS {
 
             // 5. wallpaper: a texture, except the monitor's active tile, which shows the live layer 0
             if (!tp.liveWallpaper) {
-                if (const auto tex = g->assets.wallpaper(tp.id, mon, tp.big))
+                if (const auto tex = g->assets.wallpaper(tp.id, mon, tp.big && tp.box.w * 2 >= W))
                     addTexture(ctx, mon, tex, tp.box, tp.wallA, tp.radius, tp.box);
             } else {
                 {
@@ -131,7 +133,7 @@ OMASPACES_NS {
             if (WS) {
                 CIdentityAfter identity(ctx);
                 CNestedScope   nested(ctx, mon);
-                (g_pHyprRenderer.get()->*SRendererAccess::allClients())(ctx, mon, WS, f.now, Render::eSceneMode::WORKSPACE_WINDOWS, B - D, S);
+                (g_pHyprRenderer.get()->*SRendererAccess::allClients())(ctx, mon, WS, f.now, Render::eSceneMode::WORKSPACE_WINDOWS, B - D * SC, S);
             }
 
             // 9. grey (M1: background at 0.45), 10. active-workspace frame
@@ -150,7 +152,7 @@ OMASPACES_NS {
         }
 
         bool drawMonitor(Render::CRenderContext& ctx, const PHLMONITOR& mon, SMonFrame& f, eRenderStage stage) {
-            if (ctx.m_renderingSnapshot || locked())
+            if (ctx.m_renderingSnapshot || locked() || mon->isMirror())
                 return false;
             const auto cpu0 = Time::steadyNow();
             planFrame(mon, f, f.t);
@@ -205,6 +207,8 @@ OMASPACES_NS {
             if (!g || g->inside > 0 || !ev.monitor)
                 return;
             guarded("stage", [&] {
+                if (ev.monitor->isMirror()) // renderMirrored copies the source's frame, overview included (RR-01)
+                    return;
                 auto& f = frameOf(ev.monitor);
                 if (!f.presented)
                     attachMonitor(ev.monitor);
@@ -237,8 +241,16 @@ OMASPACES_NS {
                             break;
                         if (ev.stage == RENDER_LAST_MOMENT)
                             logOnce("lastmoment", "RENDER_POST_WINDOWS did not come on this render path; drawing at RENDER_LAST_MOMENT");
-                        if (drawMonitor(ev.context->get(), ev.monitor, f, ev.stage))
+                        if (drawMonitor(ev.context->get(), ev.monitor, f, ev.stage)) {
                             g->drawnSinceOpen = true;
+                            // RR-04: the solitary-client path recorded the software cursor before
+                            // LAST_MOMENT; record it again on top (a no-op for a hardware cursor).
+                            if (ev.stage == RENDER_LAST_MOMENT && g_pHyprRenderer->shouldRenderCursor()) {
+                                CRegion all{0, 0, INT16_MAX, INT16_MAX};
+                                Pointer::mgr()->renderSoftwareCursorsFor(ev.context->get(), ev.monitor, f.now, all);
+                                ++g->cursorRedraws;
+                            }
+                        }
                         break;
                     }
                     case RENDER_POST: {
@@ -261,15 +273,69 @@ OMASPACES_NS {
             });
         }
 
+        namespace {
+            Desktop::Types::COverridableVar<bool>* noWobbleOf(const PHLWINDOW& w) {
+                return w && w->m_ruleApplicator ? &w->m_ruleApplicator->noWobble() : nullptr;
+            }
+
+            std::vector<PHLWINDOWREF>::iterator findQuieted(const PHLWINDOW& w) {
+                return std::ranges::find_if(g->quieted, [&](const PHLWINDOWREF& r) { return r.lock() == w; });
+            }
+
+            void quiet(const PHLWINDOW& w, const char* why) {
+                auto* v = noWobbleOf(w);
+                if (!v || findQuieted(w) != g->quieted.end())
+                    return;
+                if (v->hasValue() && v->getPriority() == Desktop::Types::PRIORITY_SET_PROP)
+                    return; // a setprop of someone else's: theirs to keep
+                v->set(true, Desktop::Types::PRIORITY_SET_PROP);
+                std::erase_if(g->quieted, [](const PHLWINDOWREF& r) { return r.expired(); });
+                g->quieted.emplace_back(w);
+                tlog("quiet", "why={} windows={}", why, g->quieted.size());
+            }
+        }
+
+        void onWindowClose(const PHLWINDOW& w) {
+            if (g && g->state != EState::CLOSED)
+                quiet(w, "close");
+        }
+
+        void onWindowOpen(const PHLWINDOW& w) {
+            if (!g || !w)
+                return;
+            const auto it = findQuieted(w);
+            if (it == g->quieted.end())
+                return;
+            if (auto* v = noWobbleOf(w))
+                v->unset(Desktop::Types::PRIORITY_SET_PROP);
+            g->quieted.erase(it);
+            tlog("quiet", "why=open windows={}", g->quieted.size());
+        }
+
+        void quietClosingWindows() {
+            for (const auto& w : Desktop::windowState()->windows())
+                if (w && !w->mapped())
+                    quiet(w, "fading");
+        }
+
+        void releaseQuieted() noexcept {
+            try {
+                for (const auto& r : g->quieted)
+                    if (auto* v = noWobbleOf(r.lock()))
+                        v->unset(Desktop::Types::PRIORITY_SET_PROP);
+                g->quieted.clear();
+            } catch (...) {}
+        }
+
         void attachMonitor(const PHLMONITOR& mon) {
             if (!g || !mon)
                 return;
             auto&           f  = frameOf(mon);
             const MONITORID id = mon->m_id;
-            f.presented        = mon->m_events.presented.listen([id](const Time::steady_tp& t) {
+            f.presented        = hooks::listener(mon->m_events.presented.listen([id](const Time::steady_tp& t) {
                 if (g)
                     guarded("presented", [&] { onPresented(id, t); });
-            });
+            }));
             if (f.plan.order.capacity() < kMaxTiles)
                 f.plan.order.reserve(kMaxTiles);
         }
@@ -278,18 +344,21 @@ OMASPACES_NS {
             if (!g || !mon)
                 return;
             onMonitorRemoved(mon); // drops the frame data (its presented listener too)
+            g->assets.dropMonitor(mon->m_id);
         }
 
         std::string dump() {
-            std::string out = std::format("state={} serial={} broken={} e_now={:.5f} toggles={} draws={} nested_preblurs={} culled={} closed_pending={} announced={}\n",
+            std::string out = std::format("state={} serial={} broken={} e_now={:.5f} toggles={} draws={} nested_preblurs={} culled={} closed_pending={} announced={} "
+                                          "cursor_redraws={}\n",
                                           stateName(g->state), g->serial, g->broken ? 1 : 0, g->state == EState::CLOSED ? 1.F : g->zoom.value(Time::steadyNow()),
-                                          g->toggles, g->draws, g->nestedPreBlurs, g->culledTiles, g->closedPending ? 1 : 0, g->announced ? 1 : 0);
+                                          g->toggles, g->draws, g->nestedPreBlurs, g->culledTiles, g->closedPending ? 1 : 0, g->announced ? 1 : 0, g->cursorRedraws);
             const std::string& shape = (*Pointer::Cursor::overrideController).*cursorShapeMember(SCursorShapeTag{});
             std::format_to(std::back_inserter(out), "selection mon={} ws={} index={} shown={} cursor_override={}\n", g->sel.monitor, g->sel.workspace, g->sel.lastIndex,
                            g->sel.shown ? 1 : 0, shape.empty() ? std::string{"-"} : shape);
             out += live::describe();
             out += input::describe();
             out += g->assets.describe();
+            out += hooks::describe();
             for (const auto& m : State::monitorState()->monitors()) {
                 if (!m)
                     continue;

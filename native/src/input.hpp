@@ -15,8 +15,28 @@
 // cannot act on a click through a tile), unconstrainMouse() at open; the bus input.mouse.* events
 // are cancelled while held: motion selects the tile under the pointer after more than 2 px (in x
 // or y, as Service.qml), empty space hides the selection, a click (press and release on the same
-// tile, never more than space(8) away from the press) commits it, never over layers 2 and 3.
+// tile, never more than space(8) away from the press) commits it, never over layers 2 and 3
+// (their input regions: a layer's empty, click-through parts do not count).
 // A release is cancelled exactly when its press was, also after the close.
+//
+// Focus at open (§9.2, O21, O22): the client under the pointer gets wl_pointer.leave and the
+// focused client gets wl_keyboard.leave (seat level only: Hyprland's focused window, the bar's
+// title and hyprctl activewindow do not change). A lone-Alt client then never sees the Alt of the
+// opening chord released, so its menu does not toggle, and no hover stays lit in a tile.
+// A button pressed before the open and still down holds the pointer's leave back until its
+// release, as Hyprland holds a focus change back while buttons are held: the leave would release
+// the button for that client, and the real release, after a close, would then reach a client
+// with no button down (Hyprland's "sendButton release on a non-pressed button"). Its release is
+// not ours (it goes to that client); the leave follows it.
+// At the release our grab is taken out of the seat without setGrab(nullptr): its refocus() would
+// hand the keyboard to the window under the pointer under follow_mouse 1. The keyboard goes back
+// to Hyprland's focused surface (fixFocus() first, for a switch the grab held back), and the
+// pointer to the surface under it with refocusPointer(), which never moves the keyboard. While
+// the session is locked the stock setGrab(nullptr) runs instead: the lock screen owns the focus.
+//
+// A commit keeps an empty grab after its switch (the closing guard) until CLOSED: the second
+// click of a double-click on a tile, or any click while the tile grows, reaches nobody (IN-02).
+// The keys are released early in CLOSING, so typing goes to the target at once.
 //
 // The bus input.keyboard.key listener only stamps key times (the anchor of §6.2); it never cancels.
 #pragma once
@@ -35,13 +55,20 @@ OMASPACES_NS {
 
     struct SInputState {
         bool                      held = false; // OPENING/OPEN (and CLOSING until the deferred release)
+        bool                      closingGuard = false; // a commit's empty grab after its switch, until CLOSED
         UP<SEventLoopDoLaterLock> releaseLater; // a pending deferred release (a reversal drops it)
+        uint64_t                  releaseGen = 0; // bumped by take() and releaseLater(): only the latest release runs
         uint64_t                  takes = 0, releases = 0;
         uint64_t                  keysStamped = 0, keysTaken = 0, keysActed = 0, repeats = 0, releasesOwned = 0;
         uint64_t                  moves = 0, buttons = 0, axes = 0, hovers = 0, clicks = 0, focusFixes = 0;
+        uint64_t                  kbLeaves = 0, ptrLeaves = 0, kbRestores = 0, ptrRefocuses = 0;
+        bool                      leaveHeld = false; // the pointer's leave waits for buttons pressed before the open
+        UP<SEventLoopDoLaterLock> leaveLater;        // that leave, queued by their release
+        uint64_t                  leavesHeld = 0;    // opens that held the leave back
 
         SP<IKeyboardEventHandler> keys; // lives as long as the plugin: owned releases still reach it
-        SP<CSeatGrab>             grab; // the empty pointer grab while held
+        SP<CSeatGrab>             grab; // the empty pointer grab while held (and the closing guard)
+        WP<CSeatGrab>             lastGrab; // the last grab we installed (unload record: nobody may hold it then)
 
         // key repeat of the last held arrow or Tab
         SP<CEventLoopTimer> repeat;
@@ -59,25 +86,38 @@ OMASPACES_NS {
         // Bus listeners (key stamps, mouse move/button/axis) and the key handler object.
         void init();
 
-        // OPENING: push the key handler, set the empty pointer grab, unconstrainMouse(). Not from
-        // inside the handler stack's dispatch (binds run before it, so the Alt+Up bind is fine).
-        // A pending deferred release is cancelled.
+        // OPENING: push the key handler, the keyboard and pointer leaves, unconstrainMouse(), the
+        // empty pointer grab. Not from inside the handler stack's dispatch (binds run before it,
+        // so the Alt+Up bind is fine). A pending deferred release is cancelled, also one already
+        // in the running idle batch (the generation check).
         void take();
 
-        // Remove the key handler and the pointer grab now (lock listener, unload, deferred release).
+        // Remove the key handler and the pointer grab now and give the focus back (lock listener,
+        // cancel, unload, deferred release).
         void releaseNow();
 
         // Release from a tracked doLater: never change the handler stack inside its own dispatch.
+        // In CLOSING after a commit only the keys go; the closing guard stays until CLOSED.
         void releaseLater();
 
-        // A commit: drop only the pointer grab now, before the switch, so the keyboard focus can
-        // follow the workspace change (a grab refuses focus to every surface it does not hold).
+        // A commit, before its switch: take our grab out of the seat without a refocus, so the
+        // switch can focus the target's window (a grab refuses focus to every surface it does
+        // not hold) and nothing focuses the window under the pointer first.
         void dropPointerGrab();
 
-        // Unload: releaseNow(), drop the pending release, remove the repeat timer.
+        // A commit, after its switch: an empty grab again (the keyboard focus has moved; an
+        // empty grab does not move it), kept until CLOSED.
+        void guardClosing();
+
+        // The CLOSED cleanup: the end of the closing guard, the keyboard re-synced with
+        // Hyprland's focus, the pointer back on the surface under it.
+        void closedFocus();
+
+        // Unload: releaseNow(), drop the pending release and leave, remove the repeat timer.
         void exit() noexcept;
 
-        // Is a global position over a mapped layer-2 or layer-3 surface (bar, dock, notifications)?
+        // Is a global position over the input region of a mapped layer-2 or layer-3 surface (bar,
+        // dock, notification cards)? The click-through parts of a layer do not count.
         bool overTopLayers(const Vector2D& global);
 
         // One line for dump().
