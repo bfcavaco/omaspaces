@@ -128,6 +128,7 @@ OMASPACES_NS {
                         compat::reregisterEvent();
                         refreshSettings();
                         g->assets.request("config reloaded");
+                        tilefb::onConfigReloaded();
                     });
             }));
             add(ev.exit.listen([] {
@@ -196,6 +197,7 @@ OMASPACES_NS {
             dropDoLaters();
             compat::unregisterAll();      // 7. event, hyprctl command, Lua functions
             g->assets.releaseTextures();  // 8. textures, on the main thread
+            tilefb::releaseAll();         //    tile pictures (EGL made current first)
             render::releaseQuieted();     //    the no_wobble properties we set (render.hpp)
             render::releaseBlurOffs();    //    the blur rules we turned off (none outside a render)
             render::blurBack();           //    no pre-blur of the overview stays

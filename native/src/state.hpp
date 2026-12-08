@@ -10,6 +10,7 @@
 #include "input.hpp"
 #include "hooks.hpp"
 #include "reorder.hpp"
+#include "tilefb.hpp"
 
 OMASPACES_NS {
     enum class EState : uint8_t {
@@ -48,6 +49,7 @@ OMASPACES_NS {
         std::vector<SBlurSaved>        deskBlurOff; // RENDER_BEGIN to POST_WINDOWS: the desktop's layers 0 and 1 under the scrim, unblurred
         int                            deskOffs = 0; // how many in this render (debug)
         bool                           preBlurStale = false; // its pre-blur may hold them unblurred: made again at full screen
+        tilefb::SDecision              pictures; // this render's tile picture decisions (tilefb.hpp)
         CHyprSignalListener            presented;
     };
 
@@ -112,6 +114,7 @@ OMASPACES_NS {
         SLiveState                                live;
         SInputState                               input;
         SReorder                                  reorder; // M3a (reorder.hpp)
+        tilefb::SState                            tilefb;  // M2 tile pictures (tilefb.hpp)
         SDiag                                     diag;
         SHooks                                    hooks;
 

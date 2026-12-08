@@ -587,7 +587,7 @@ for n, a, b, o in phases:
         f"OPEN came {tail:.0f} ms after the arrow's select, {key_ms:.0f} ms after the open key (limit {80 + refresh:.0f} ms; 57f6883e9865 ends the open 300 ms after the key whatever comes)"
         + ("" if timely else f"; not judged: the select came outside {nominal - 30}-{nominal + 20} ms"))
 
-# 7c. the big tile's live blur follows e (render.cpp, tp.blurW): no step where a small tile
+# 7c. the big tile's live blur follows e (render.cpp, tp.blurW; 1 with frosted tile pictures): no step where a small tile
 # becomes the big one (a commit's target) or the origin becomes a plain tile (OPEN)
 if has_zs:
     nb, bad, worst = 0, 0, 0.0
@@ -595,7 +595,9 @@ if has_zs:
         if not any(x.endswith("b") for x in d.get("order", "").split(",")):
             continue
         nb += 1
-        dw = abs(float(d.get("blur_w", -1)) - float(d["e"]))
+        # with tile pictures (M2, frosted cards in small tiles) the big tile keeps all of its blur
+        want = 1.0 if d.get("blur_full") == "1" else float(d["e"])
+        dw = abs(float(d.get("blur_w", -1)) - want)
         if dw > 0.002 and not (float(d["e"]) > 0.999 and float(d.get("blur_w", 0)) >= 0.999):
             bad += 1
             worst = max(worst, dw)

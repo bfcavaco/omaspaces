@@ -562,6 +562,85 @@ the merge had to reconcile, beyond the text:
   (quick): smoke PASS; T11 34/0; T4 42/0; T5 19/0 (1 relative); T6 23/0;
   T7 36/0; T10 26/0 (1 relative); review_regress 11/0.
 
+## M2 tile pictures (build `269a9d3ad127`, salted test build `m2i-5`)
+
+The user's feedback on `57f6883e9865` (pixelated tiles, the zoom on entering a
+tile losing frames) and the M2 design with its review are resolved by tile
+pictures (design §7.8): every small tile is a picture rendered at 4x the tile,
+stored at 2x with mipmaps and drawn as one rounded trilinear quad, rendered
+again only when its stamp changes. `plugin:omaspaces:tile_pictures = 0`
+restores the direct path at runtime.
+
+What the review asked for, and how it is resolved:
+
+- **Frost mask needs a stencil.** Canvases are monitor-sized work buffers from
+  Hyprland's pool (they carry the monitor's stencil), content in the top-left
+  corner, reduced 2:1 into the stored picture. The cards go through Hyprland's
+  own stencil path (`blurredBG` with `DISCARD_ALPHA`). T12.frost checks that
+  nothing outside the card boxes is frosted.
+- **Stale pictures during the reveal.** A picture not made for this opening is
+  made before its tile shows (at once for a drawn tile, within the budget while
+  the big tile covers it); the card snapshot is taken per opening. T12.stale-closed
+  (a terminal closed on a hidden workspace while closed is gone at OPEN, and the
+  pictures render before the first OPENING draw) and T12.stale-open (a window
+  opened on a hidden workspace shows within 0.3 s).
+- **Re-keying after M3a's renumber.** Pictures are keyed by the CWorkspace
+  object, which `changeWorkspaceID` keeps; a weak reference drops the picture
+  when the workspace goes. T12.renumber: after Shift+Left each tile shows the
+  workspace now at its id.
+- **Frost vs Round A's blurW.** With frosted pictures the big tile keeps its
+  live blur in full (`blurW = 1`, `blur_full=1` in the draw line; T10's
+  blur-weight check follows it), and near the slot its picture covers the canvas
+  (alpha 1 - e/0.1), so the hand-over is frosted to frosted.
+- **Cap smaller than the visible tiles.** The cap counts only pictures that are
+  not on the board's plan this frame; a visible picture is never evicted.
+- **Minors.** The canvas draws and the stamp hash the same wallpaper texture
+  (the full-size one when resident, else the quarter-size one; the frost uses the
+  quarter-size one); no_screen_share boxes fade out with e on the big tile, so
+  T5's exact ends hold; cost measured against Round A + M3a in the same instance
+  (below); a zoomed tile is its z = 1 picture magnified (T12.zoom-picture).
+- **Decision D11** (recorded for the user in design §8.5): frosted cards in
+  small tiles, from the tile's own wallpaper, a snapshot per opening (QML
+  parity); `tile_pictures_frost = 0` gives Round A's unfrosted cards back.
+  **D16:** no_screen_share windows are black boxes in tiles.
+
+Measurements (3 x 2560x1440, blur 12 x 4, moving blurred Omasense stand-ins,
+interleaved `tile_pictures` 0 and 1 in one instance; other agents' instances
+may share the GPU):
+
+| phase | direct path: fps/mon, long intervals | pictures: fps/mon, long intervals | GPU pass p50 / p90 / max ms (glFinish, diagnostic), direct -> pictures |
+|---|---|---|---|
+| rest | 59.4, 0/1610 | 59.5, 0/1613 | 4.65 / 6.05 / 10.4 -> 4.69 / 5.83 / 13.6 |
+| navigation | 59.3, 0/1683 | 59.4, 0/1698 | 4.68 / 6.05 / 9.4 -> 4.71 / 5.92 / 10.3 |
+| drag (M3a, cancelled) | 59.4, 0/1316 | 59.4, 0/1315 | 4.66 / 6.07 / 9.0 -> 4.72 / 5.92 / 9.1 |
+| open | 56.7, 0/494 | 56.9, 1/491 (30 ms) | 4.82 / 6.20 / 8.1 -> 5.31 / 6.50 / 16.7 |
+| close | 58.7, 0/424 | 54.6, 0/387 | 5.91 / 6.57 / 11.3 -> 6.09 / 7.92 / 11.4 |
+
+Without glFinish (runs b5, 3 interleaved rounds) every phase holds about 60 fps
+per output on both paths; Round A's own build `ce8873bc3c48` in the same scene
+(run ra, sequential): rest 59.4, navigation 59.3, open 56.9. With pictures the
+open's first frame renders the pictures of the visible tiles and the card
+snapshot (about 1 ms of GPU per picture; the frame's pass 10-17 ms against 6-8
+on the direct path), and the close pays the big tile's canvas (p50 +0.2 ms, p90
++1.3 ms). Both stay inside the refresh here, but they are the open items for the
+live trial (below). Per picture render 0.03 ms of CPU at the median. Evidence:
+`~/.cache/omaspaces-harness/m2i-b5`, `m2i-b6`, `m2i-ra` (`out/m2b/stats.txt`).
+
+Tests on `269a9d3ad127` (quick): smoke PASS; T4 42/0; T5 19/0 (1 relative);
+T10 26/0 (1 relative); T11 33/0 (1 relative; its drag-active-pixels mean limit
+is 0.1 level since M2, measured -0.07 with no pixel over 4 levels, the bug it
+guards was +0.24); T12 13/0 (1 relative); review_regress 11/0. On
+`26625e3f86c8` (the same but for the canvases' wallpaper texture): T1 13/0,
+T2 5/0, T3 13/0, T6 23/0, T7 36/0 (output removal and unload in every state),
+T8 3/0, T9 61/0, T10 26/0 after one retry (z-continuity 0.0618 against 0.056
+once, on a frame at regular pacing). T12 on pictures: text tiles 37.2 / 42.3 /
+42.2 dB (direct 27.3 / 32.5 / 32.5), OPEN = rest = reopen 99 dB, no_screen_share
+red pixels 0 on both paths (57f6883e9865: 32975), 13 pictures 51 MB with three
+boards open, 0 pictures 10 s after a close with keep_ms 4000.
+
+Open: the live run on 3 outputs (frost look by eye, cost of the open's first
+frame and the close on real flips); real Omasense; D11 and D16 await the user.
+
 ## Open questions O1-O26 (design §14)
 
 Must-pass questions are marked (must). "Measured on `fcead38d6c1d`" marks
@@ -570,9 +649,9 @@ evidence that was not taken again on this build.
 | | answer | evidence and notes |
 |---|---|---|
 | O1 (must) | **pass** | On `57f6883e9865`, M1 scene, OPEN (e = 0, tile scale 0.166). The popup-and-subsurface client's toplevel, its subsurface and its xdg popup in the active tile, and the bottom-layer card in three tiles, were measured by colour class against the desktop geometry scaled into the tile box. Every box's centre lies within 0.4 px of its place. Every edge lies within 1.5 px, and every box is inset on all four sides by its anti-aliased edge, so nothing is shifted. At e = 1, T5's grown tile equals the plain desktop pixel for pixel (max 0 without a switch, 1 with one). RV.RR-02 checks scale 2. The titlebars and a fullscreen foot (exactly covering its tile) were measured on `fcead38d6c1d` |
-| O2 | **fail, fallback chosen** | Nothing clips window content to the tile. M1 accepts D4: a fullscreen window has square corners where the tile is rounded (about 4.6 px), and a window that extends past its monitor overflows its tile. The fix is the M2 tile framebuffers |
+| O2 | **pass with M2** | M1 accepted D4 (nothing clipped window content to the tile). Since M2 (`tile_pictures = 1`, the default) small tiles are pictures drawn with the tile's rounding and the zooming big tile is a canvas drawn back rounded, so windows and the live layer 0 are clipped to the rounded tile (design §7.8, D4 gone). `tile_pictures = 0` brings M1's look back |
 | O3 (must) | **pass** | On `57f6883e9865`: the bottom layer is drawn in every tile of its monitor where no window covers it (3 tiles here), within 0.5 px. It is live: in two shots 1 s apart while open, its moving bar changed in all three tiles (161 px each). The only other changes were a hidden window's counter in its tile and the blurred desktop behind the scrim. The background layer live in the active tile: measured on `fcead38d6c1d` |
-| O3b | partial | The live scenes carry Omasense stand-ins: three translucent, blurred cards on a bottom layer per output (`scene-live.sh`). In every tile they are drawn with no nested pre-blur (O19). The grown tile equals the desktop with them in it (T5), and their cost is inside T8's numbers. Their frosted look in small tiles was not judged by eye, and real Omasense was not run. Fallback ready: Omasense only in the active tile until M2 |
+| O3b | **pass with M2** | Omasense stand-ins (three translucent, blurred cards per output, `scene-live.sh`). Since M2 the cards of small tiles are a per-opening snapshot frosted with the tile's own wallpaper through Hyprland's blur (D11, design §7.8): T12 measures the card boxes closer to the ideal than Round A's unfrosted cards (13: 34.0 -> 34.9 dB, 33 and 36: 39.3 -> 40.2 dB) and nothing frosted outside them. The big tile keeps its live blur in full while it zooms, so the hand-over is frosted to frosted. Real Omasense was not run |
 | O4 | not measured | `backdrop_blur` stays 1 (live). In T8, blur 1 and 2 pace the same in the harness (570 and 553 intervals over 1.5 refreshes, all Hyprland's renders). GPU time needs timer queries (M2); the live trial can compare the two by pacing (`docs/live-trial.md` §5) |
 | O5 (must for mpv, foot) | **pass** | T3 on `57f6883e9865`. In hidden tiles the first commit with a buffer comes 4.4-30.7 ms (mpv) and 0.3-4.4 ms (foot) after the key. At full output rate, mpv makes 60.0-60.4 commits/s with 0 drops, and foot and the conflogs draw 1.00 frames per presented frame. No protocol error in any client log of T1-T8. Suspension is restored 1.9-5.2 ms after CLOSED. Browser resume (not must): Chrome's first frame 29-61 ms after the key; its rate is relative here |
 | O6 | partial | Keysyms come from the given keyboard's own xkb state: wtype sends evdev code 1, and the plugin still saw Right, Left, End and Escape. Other layouts and `caps:escape` were not tested, because the virtual keyboards bring their own keymaps |
@@ -595,7 +674,7 @@ evidence that was not taken again on this build.
 | O23 (must) | **pass, with a different fix** | The bus events (`workspace.active`, `window.moveToWorkspace`, `window.active`) fire *before* `updateSuspendedStates` in the same call, so a pass in the same call finds nothing. The plugin queues a tracked `doLater` pass at those events and at every key press, before the binds run. It wakes what Hyprland just suspended before the configures go out. T3 on `57f6883e9865`: no suspended configure while open in 10 of 10 opens, including a pass-through switch while open (NESTED-3 shows 32, still OPEN) and a window moved to 26 while open (no drop in its frames). Suspension is handed back after each T7 case (the conflog on 32 is `suspended=1` again) |
 | O24 | not measurable here | In the headless harness the prediction error is about one refresh by construction (T2: p95 16.6-17.5 ms). `trial_report.py`'s `O24-prediction` judges it on real flips. The margin already comes from Hyprland's render times (`render_margin_ms = -1`) |
 | O25 | partial | Cold start without shader warm-up: the first press after a load reaches the commit of its first zoomed frame in 16.3-18.3 ms (p50), against 2.6-4.2 ms idle and 10.0-11.4 ms busy. To the predicted vblank, p95 is 32.3-34.2 ms (limit 37.4): about one refresh later than a warm press. Warm-up was not tried |
-| O26 | seen, fallback planned | Windows are drawn at about 1/6 scale without mipmaps, so fine text aliases and shimmers during the zoom. The fallback, M2 tile framebuffers at 2x downsampled, is planned for M2 |
+| O26 | **pass with M2** | Small tiles are pictures rendered at 4x the tile, stored at 2x with mipmaps and drawn trilinear (design §7.8). T12, text tiles against the ideal downscale: 27.3 / 32.5 / 32.5 dB on the direct path, 37.2 / 42.3 / 42.2 dB with pictures; a zoomed tile at rest is its z = 1 picture magnified (41 dB, the direct path 29 dB), and the selection away and back is exact (99 dB) |
 
 ## Known gaps and deviations
 

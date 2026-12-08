@@ -50,6 +50,8 @@ OMASPACES_NS {
             const EState from = g->state;
             g->state          = s;
             ++g->serial;
+            if ((from == EState::CLOSED || from == EState::CANCELLED) && s != EState::CLOSED && s != EState::CANCELLED)
+                g->tilefb.opening = g->serial; // a new opening: its pictures and card snapshot are made again (tilefb.cpp)
             tlog("state", "from={} to={} serial={}", stateName(from), stateName(s), g->serial);
         }
 
@@ -546,6 +548,10 @@ OMASPACES_NS {
             if (g)
                 g->assets.releaseIdle();
         }); // decoded wallpapers (assets.hpp)
+        guarded("closed pictures", [] {
+            if (g)
+                tilefb::armExpiry();
+        }); // tile pictures kept for keep_ms (tilefb.hpp)
         guarded("closed announce", [] {
             if (g && g->announced)
                 compat::announceClosed();

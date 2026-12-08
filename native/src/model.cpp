@@ -161,7 +161,9 @@ OMASPACES_NS {
         p.layout        = layoutFor(b.n, W, H, k);
         p.tiles         = b.n;
         p.R             = R;
-        const float e   = std::clamp(g->zoom.value(t), 0.F, 1.F);
+        const float hold = g->opt.debugHoldE.get(); // tests (T12): OPEN drawn at a fixed zoom, the origin as the big tile
+        const bool  held = hold >= 0.F && g->state == EState::OPEN;
+        const float e    = std::clamp(held ? hold : g->zoom.value(t), 0.F, 1.F);
         p.e             = e;
         // Less than half a pixel from the full output, the big tile is the full output: scale
         // exactly 1, so the last frames of a close match the plain desktop (at a scale just
@@ -191,7 +193,7 @@ OMASPACES_NS {
         // (Service.qml:1512, :1519). At rest (OPEN) the origin is a tile like the others: drawn
         // in index order, its picture at 0.9 (:1647), zoomable once it is no longer active (a
         // switch while open); only its shadow and frame still fade in (decor, 160 ms).
-        const bool  settled  = g->state == EState::OPEN;
+        const bool  settled  = g->state == EState::OPEN && !held;
 
         std::array<STilePlan, kMaxTiles>& tiles = f.scratch;
         int                               bigIdx = -1, zoomIdx = -1;
@@ -227,6 +229,11 @@ OMASPACES_NS {
                 // look (exact at e = 1, T5). No jump when the origin becomes a plain tile at OPEN
                 // or when a commit makes a small tile the big one.
                 tp.blurW       = eBig;
+                // With frosted tile pictures the small tiles' cards are frosted too: the big
+                // tile keeps all of its blur, so the look is frosted at both ends (design M2 §6.5).
+                if (tilefb::bigFullBlur())
+                    tp.blurW = 1;
+                tp.e           = eBig;
                 bigIdx         = i;
             } else {
                 const float fade = bigRole ? decor : others; // the origin's decor fades in at OPEN

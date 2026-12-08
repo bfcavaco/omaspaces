@@ -198,43 +198,80 @@ OMASPACES_NS {
             }
         }
 
-        // One tile (§7.2 items 3-10).
-        void drawTile(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, const SMonFrame& f) {
+        // The windows of a noScreenShare rule never show in a tile, on any path (design M2 §7):
+        // a monitor screencopy copies the presented frame, tiles included. Their surfaces are
+        // dropped from the pass (DISCARD) and a black box stands in at alpha a, as Hyprland's
+        // own monitor share does for a visible one (ScreenshareFrame.cpp:286-320). The big tile
+        // keeps the surfaces and fades the box out with e (a = 1 - e): black in its slot, the
+        // desktop's own look at full screen, no step at either end.
+        int hideNoShare(Render::CRenderContext& ctx, const PHLMONITOR& mon, size_t from, const PHLMONITOR& WM, const Vector2D& origin, float s, float a, bool discard) {
+            auto&                  els = currentPassOf(ctx).*passElementsMember(SPassElementsTag{});
+            std::vector<PHLWINDOW> hidden;
+            for (size_t i = from; i < els.size(); ++i) {
+                auto& d = els[i];
+                if (!d.element || d.element->type() != EK_SURFACE)
+                    continue;
+                const auto& w = static_cast<CSurfacePassElement*>(d.element.get())->m_data.pWindow;
+                if (!w || !w->m_ruleApplicator || !w->m_ruleApplicator->noScreenShare().valueOrDefault())
+                    continue;
+                if (discard)
+                    d.discard = true;
+                if (std::ranges::find(hidden, w) == hidden.end())
+                    hidden.push_back(w);
+            }
+            if (a > 0.002F)
+                for (const auto& w : hidden) {
+                    const CBox     b = w->getWindowMainSurfaceBox();
+                    const Vector2D p = WM ? b.pos() - WM->m_position : b.pos();
+                    addRect(ctx, mon, CBox{origin + p * s, b.size() * s}, CHyprColor(0, 0, 0, a), 0);
+                }
+            return static_cast<int>(hidden.size());
+        }
+
+        // Steps 5-8 of a tile (§7.2) at scale s, its top-left at `origin` (logical): the tile
+        // itself on the direct path, or a picture's canvas (tile pictures, tilefb.hpp: origin 0,
+        // radius 0, the rest look: wallpaper at 0.9, cards from the opening's snapshot).
+        struct SContent {
+            float    s = 1;
+            Vector2D origin;
+            float    radius = 0;
+            bool     canvas = false;
+        };
+
+        void content(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, const SMonFrame& f, const SContent& c) {
             const double   W  = mon->m_size.x;
-            const float    S  = static_cast<float>(tp.box.w / W);
-            if (S <= 0.0001F)
-                return;
             const double   SC = mon->m_scale;
-            const Vector2D B  = Vector2D{tp.box.x, tp.box.y} * SC / S; // the hints apply to pixel boxes: (p_px + B) * S (RR-02)
+            const float    s  = c.s;
+            const Vector2D B  = c.origin * SC / s; // the hints apply to pixel boxes: (p_px + B) * s (RR-02)
             const auto     WS = tp.ws.lock();
             const auto     WM = WS ? WS->m_monitor.lock() : nullptr;
             const Vector2D D  = WM ? WM->m_position - mon->m_position : Vector2D{}; // 0 on its own board (§7.3)
             const STheme&  th = g->assets.theme();
-
-            // 3. shadow (a texture, stretched), 4. backdrop
-            if (tp.shadowA > 0.002F)
-                if (const auto& sh = g->assets.shadow())
-                    addTexture(ctx, mon, sh, CBox{tp.box.x - kShadowPad, tp.box.y - kShadowPad + kShadowOffset, tp.box.w + 2 * kShadowPad, tp.box.h + 2 * kShadowPad},
-                               tp.shadowA, 0, CBox{});
-            addRect(ctx, mon, tp.box, th.bg, tp.radius);
+            const CBox     box = c.canvas ? CBox{c.origin, Vector2D{W * s, mon->m_size.y * s}} : tp.box;
+            const float    wallA = c.canvas ? 0.9F : tp.wallA;
+            const float    dim   = c.canvas ? (tp.liveWallpaper ? 0.1F : 0.F) : tp.liveWallDim;
 
             // Layers 0 and 1 in a small tile draw without their live blur (§7.6, §8.5): each
             // blurred surface would blur the whole screen behind it again at full size (about 1.2
             // ms of GPU and of driver-thread CPU each per output frame with blur 12 x 4; 5-6
             // tiles per output halved the frame rate on 3 outputs), and what it frosts is the
-            // scrim and the neighbours behind the tile, not the tile's own wallpaper. The big
-            // tile keeps it, weighed by tp.blurW (e): its cards frost in as it grows and out as
-            // it shrinks, so the desktop it becomes (or comes from) is exact (T5) and nothing
-            // jumps where it turns into a small tile. Below 1 % the blur is not drawn at all.
-            const bool unblur = !tp.big || tp.blurW < 0.01F;
+            // scrim and the neighbours behind the tile, not the tile's own wallpaper. In a
+            // picture the cards are frosted from the tile's own wallpaper instead (tilefb.hpp).
+            // The big tile keeps it, weighed by tp.blurW: in full with frosted pictures (the
+            // look is frosted at both ends of the zoom), else by e (Round A: its cards frost in
+            // as it grows and out as it shrinks). Below 1 % the blur is not drawn at all.
+            const bool unblur = c.canvas || !tp.big || tp.blurW < 0.01F;
+
+            if (c.canvas)
+                addRect(ctx, mon, box, th.bg, 0); // the backdrop under the 0.9 wallpaper, as on the direct path
 
             // 5. wallpaper: a texture, except the monitor's active tile, which shows the live layer 0
             if (!tp.liveWallpaper) {
-                if (const auto tex = g->assets.wallpaper(tp.id, mon, tp.big && tp.box.w * 2 >= W))
-                    addTexture(ctx, mon, tex, tp.box, tp.wallA, tp.radius, tp.box);
+                if (const auto tex = g->assets.wallpaper(tp.id, mon, c.canvas || (tp.big && box.w * 2 >= W))) // canvases: the full-size texture when it is there (tilefb stamps it)
+                    addTexture(ctx, mon, tex, box, wallA, c.radius, box);
             } else {
                 {
-                    CTileHint     hint(ctx, B, S);
+                    CTileHint     hint(ctx, B, s);
                     CNestedScope  nested(ctx, mon);
                     CBlurOffScope off(mon, 0, unblur);
                     const size_t  before = passSize(ctx);
@@ -242,13 +279,14 @@ OMASPACES_NS {
                     if (!unblur && tp.blurW < 1)
                         weighBlur(ctx, before, tp.blurW);
                 }
-                if (tp.liveWallDim > 0.002F)
-                    addRect(ctx, mon, tp.box, th.bg.modifyA(tp.liveWallDim), tp.radius);
+                if (dim > 0.002F)
+                    addRect(ctx, mon, box, th.bg.modifyA(dim), c.radius);
             }
 
-            // 6. this monitor's bottom layer (Omasense cards), live in every tile
-            {
-                CTileHint     hint(ctx, B, S);
+            // 6. this monitor's bottom layer (Omasense cards): live, or in a picture the
+            // opening's snapshot with its frost
+            if (!c.canvas || !tilefb::addCards(ctx, mon, tp, s)) {
+                CTileHint     hint(ctx, B, s);
                 CNestedScope  nested(ctx, mon);
                 CBlurOffScope off(mon, 1, unblur);
                 const size_t  before = passSize(ctx);
@@ -260,10 +298,48 @@ OMASPACES_NS {
             // 7. the windows; renderAllClientsForWorkspace pushes its own TRANSLATE/SCALE hint (F6),
             // 8. identity afterwards
             if (WS) {
-                CIdentityAfter identity(ctx);
-                CNestedScope   nested(ctx, mon);
-                (g_pHyprRenderer.get()->*SRendererAccess::allClients())(ctx, mon, WS, f.now, Render::eSceneMode::WORKSPACE_WINDOWS, B - D * SC, S);
+                const size_t before = passSize(ctx);
+                {
+                    CIdentityAfter identity(ctx);
+                    CNestedScope   nested(ctx, mon);
+                    (g_pHyprRenderer.get()->*SRendererAccess::allClients())(ctx, mon, WS, f.now, Render::eSceneMode::WORKSPACE_WINDOWS, B - D * SC, s);
+                }
+                const bool fade = tp.big && !c.canvas;
+                hideNoShare(ctx, mon, before, WM, c.origin, s, fade ? 1.F - tp.e : 1.F, !fade);
             }
+        }
+
+        // One tile (§7.2 items 3-10).
+        void drawTile(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, const SMonFrame& f, const tilefb::SDecision& d) {
+            const double   W  = mon->m_size.x;
+            const float    S  = static_cast<float>(tp.box.w / W);
+            if (S <= 0.0001F)
+                return;
+            const STheme&  th = g->assets.theme();
+
+            // 3. shadow (a texture, stretched), 4. backdrop
+            if (tp.shadowA > 0.002F)
+                if (const auto& sh = g->assets.shadow())
+                    addTexture(ctx, mon, sh, CBox{tp.box.x - kShadowPad, tp.box.y - kShadowPad + kShadowOffset, tp.box.w + 2 * kShadowPad, tp.box.h + 2 * kShadowPad},
+                               tp.shadowA, 0, CBox{});
+            addRect(ctx, mon, tp.box, th.bg, tp.radius);
+
+            // 5-8: the tile's picture (tilefb.hpp), or the big tile through its positioned
+            // canvas, with its picture over it near the slot, or the direct path
+            const auto     it   = d.mode.find(tp.id);
+            // WARM (the big tile's picture, made for the OPEN hand-over) renders from the warm list
+            const auto     mode = it == d.mode.end() || it->second == tilefb::WARM ? tilefb::DIRECT : it->second;
+            const Vector2D pos{tp.box.x, tp.box.y};
+            bool           done = mode != tilefb::DIRECT && tilefb::drawPicture(ctx, mon, tp, d, mode, [&](Render::CRenderContext& c, const STilePlan& t, float s) {
+                content(c, mon, t, f, SContent{.s = s, .canvas = true});
+            });
+            if (!done && tp.big && S < 0.9999F &&
+                tilefb::drawBig(ctx, mon, tp, [&](Render::CRenderContext& c) { content(c, mon, tp, f, SContent{.s = S, .origin = pos}); })) {
+                tilefb::drawOverlay(ctx, mon, tp, tilefb::overlayAlpha(tp.e));
+                done = true;
+            }
+            if (!done)
+                content(ctx, mon, tp, f, SContent{.s = S, .origin = pos, .radius = tp.radius});
 
             // 9. grey (M1: background at 0.45), 10. active-workspace frame
             if (tp.grey > 0.002F)
@@ -303,8 +379,22 @@ OMASPACES_NS {
             }
             // 2. no culling by Hyprland for the rest of this pass
             R::addPassElement(ctx, makeUnique<CNoSimplifyElement>());
+            // tile pictures (tilefb.hpp): what each tile draws from, the opening's card
+            // snapshot first, then the tiles, then the pictures of tiles under the big tile
+            tilefb::SDecision& dec = f.pictures;
+            tilefb::decide(ctx, mon, f, dec);
+            tilefb::addSnapshot(ctx, mon, dec, [&](Render::CRenderContext& c, float s) {
+                CTileHint     hint(c, Vector2D{}, s);
+                CNestedScope  nested(c, mon);
+                CBlurOffScope off(mon, 1, true);
+                addLayers(c, mon, 1, f.now);
+            });
             for (const STilePlan& tp : p.order)
-                drawTile(ctx, mon, tp, f);
+                drawTile(ctx, mon, tp, f, dec);
+            for (const int i : dec.warm)
+                tilefb::drawPicture(ctx, mon, f.scratch[i], dec, tilefb::WARM, [&](Render::CRenderContext& c, const STilePlan& t, float s) {
+                    content(c, mon, t, f, SContent{.s = s, .canvas = true});
+                });
 
             ++g->draws;
             g->culledTiles += p.culled;
@@ -317,21 +407,26 @@ OMASPACES_NS {
                 std::string order, zs;
                 float       blurW   = -1;
                 int         bigFull = -1; // the big tile's wallpaper: 1 full-size texture, 0 quarter-size, -1 live or none
+                CBox        bigBox{};
+                std::string picModes; // per drawn tile, its picture mode (tilefb::EMode, T12)
                 for (const STilePlan& tp : p.order) {
                     std::format_to(std::back_inserter(order), "{}{}{}", order.empty() ? "" : ",", tp.id, tp.big ? "b" : (tp.active ? "a" : ""));
                     if (std::abs(tp.z - 1.F) > 1e-5F)
                         std::format_to(std::back_inserter(zs), "{}{}:{:.5f}", zs.empty() ? "" : ",", tp.id, tp.z);
+                    const auto pm = f.pictures.mode.find(tp.id);
+                    std::format_to(std::back_inserter(picModes), "{}{}:{}", picModes.empty() ? "" : ",", tp.id, pm == f.pictures.mode.end() ? 0 : static_cast<int>(pm->second));
                     if (tp.big) {
+                        bigBox = tp.box;
                         blurW = tp.blurW;
                         if (!tp.liveWallpaper && tp.box.w * 2 >= mon->m_size.x)
                             bigFull = g->assets.hasFull(tp.id, mon) ? 1 : 0;
                     }
                 }
                 tlog("draw", "mon={} stage={} ctx_snap={} ctx_cap={} e={:.5f} tiles={} drawn={} culled={} scrim={} preblur_before={} preblur_after={} cpu_us={:.1f} "
-                             "render={} t={} sel={} order={} zs={} blur_w={:.3f} desk_off={} big_full={}",
+                             "render={} t={} sel={} order={} zs={} blur_w={:.3f} desk_off={} big_full={} blur_full={} pics={} big_box={:.2f},{:.2f},{:.2f},{:.2f}",
                      mon->m_id, stage == RENDER_POST_WINDOWS ? "POST_WINDOWS" : "LAST_MOMENT", ctx.m_renderingSnapshot ? 1 : 0, ctx.m_renderingCapture ? 1 : 0, p.e,
                      p.tiles, p.order.size(), p.culled, p.scrimCovered ? 0 : 1, pbBefore, pbAfter, msBetween(cpu0, Time::steadyNow()) * 1000.F, f.renders, ns(f.t),
-                     g->sel.shown && g->sel.monitor == mon->m_id ? static_cast<int64_t>(g->sel.workspace) : -1, order, zs.empty() ? "-" : zs, blurW, f.deskOffs, bigFull);
+                     g->sel.shown && g->sel.monitor == mon->m_id ? static_cast<int64_t>(g->sel.workspace) : -1, order, zs.empty() ? "-" : zs, blurW, f.deskOffs, bigFull, tilefb::bigFullBlur() ? 1 : 0, picModes, bigBox.x, bigBox.y, bigBox.w, bigBox.h);
             }
             return true;
         }
@@ -404,6 +499,8 @@ OMASPACES_NS {
                     }
                     case RENDER_POST_WINDOWS:
                     case RENDER_LAST_MOMENT: {
+                        if (ev.stage == RENDER_LAST_MOMENT && ev.context && f.main && g->state != EState::CLOSED)
+                            tilefb::gpuMark(ev.monitor, true); // debug_gpu: the pass renders between here and POST
                         blurRestore(f.deskBlurOff); // Hyprland's layer calls of this render are done
                         if (ev.stage == RENDER_LAST_MOMENT && ev.context && timingBuffer() &&
                             (g->state != EState::CLOSED || Time::steadyNow() - g->closedAt < std::chrono::seconds(1)))
@@ -431,6 +528,8 @@ OMASPACES_NS {
                         blurRestore(f.deskBlurOff);
                         if (g->state == EState::CLOSED || locked())
                             break;
+                        if (f.main)
+                            tilefb::gpuMark(ev.monitor, false);
                         if (f.main)
                             f.postsWithoutDraw = f.drawn ? 0 : f.postsWithoutDraw + 1;
                         tlog("post", "mon={} main={} drawn={} state={}", ev.monitor->m_id, f.main ? 1 : 0, f.drawn ? 1 : 0, stateName(g->state));
@@ -541,6 +640,7 @@ OMASPACES_NS {
             if (const auto it = g->frames.find(mon->m_id); it != g->frames.end())
                 blurRestore(it->second.deskBlurOff);
             onMonitorRemoved(mon); // drops the frame data (its presented listener too)
+            tilefb::dropMonitor(mon->m_id);
             g->assets.dropMonitor(mon->m_id);
         }
 
@@ -557,6 +657,7 @@ OMASPACES_NS {
             out += input::describe();
             out += reorder::describe();
             out += g->assets.describe();
+            out += tilefb::dump();
             out += hooks::describe();
             for (const auto& m : State::monitorState()->monitors()) {
                 if (!m)

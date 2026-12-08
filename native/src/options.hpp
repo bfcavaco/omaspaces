@@ -21,8 +21,8 @@ OMASPACES_NS {
 
     struct SOptions {
         SOpt<Config::Values::CIntValue, int64_t>       openMs, closeMs, backdropBlur, liveHidden, smallTileHz, prewarmOnAlt, keepVideoAwake, renderMarginMs,
-            debugTiming, debugReorderFailStep;
-        SOpt<Config::Values::CFloatValue, float>       scrimAlpha;
+            debugTiming, debugReorderFailStep, tilePictures, tilePicturesFrost, tilePicturesBudget, tilePicturesHz, tilePicturesCap, tilePicturesKeepMs, debugGpu;
+        SOpt<Config::Values::CFloatValue, float>       scrimAlpha, debugHoldE;
         SOpt<Config::Values::CStringValue, std::string> openBezier, closeBezier, damage;
     };
 

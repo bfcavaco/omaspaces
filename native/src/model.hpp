@@ -40,7 +40,8 @@ OMASPACES_NS {
         float           radius = 0, shadowA = 0, frameA = 0, grey = 0, wallA = 0.9F;
         float           liveWallDim = 0; // bg rect over the live wallpaper: the 0.9 wallpaper alpha of small tiles
         float           z = 1;           // the tile's zoom as drawn (1.09 selected, OutBack in between)
-        float           blurW = 0;       // big tile: the weight of its layers' live blur, e (render.cpp); small tiles: none
+        float           blurW = 0;       // big tile: the weight of its layers' live blur, e or 1 (render.cpp); small tiles: none
+        float           e = 0;           // big tile: its zoom (0 in its slot, 1 full screen)
         bool            big = false, active = false, selected = false, liveWallpaper = false; // big: the origin or target while OPENING or CLOSING
     };
 
