@@ -282,7 +282,7 @@ if not lines:
     print("NOT CLEAN no dump"); sys.exit()
 kv = dict(re.findall(r"(\w+)=(\S+)", "\n".join(lines)))
 want = {"state": "CLOSED", "held": "0", "seat_grab": "0", "our_grab": "0", "ours_in_stack": "0", "owned_keys": "0",
-        "owned_by_us": "0", "cursor_override": "-", "closed_pending": "0", "broken": "0", "taken_buttons": "0"}
+        "owned_by_us": "0", "cursor_override": "-", "closed_pending": "0", "broken": "0", "taken_buttons": "0", "leave_held": "0"}
 bad = ["%s=%s" % (k, kv.get(k)) for k, v in want.items() if kv.get(k) != v]
 print("clean" if not bad else "NOT CLEAN " + " ".join(bad))'
 }

@@ -29,10 +29,12 @@
 #                   open, and hover still selects the tile under the pointer
 #   popup           a grabbing popup is dismissed at open
 #   leave           (O21) the client under the pointer gets a pointer leave at open
+#   held-button     a button pressed before the open and held: its release reaches the client
+#                   (after the close and while open), the leave follows it, no Hyprland error
 #   dnd             a drag in progress at open: no crash, the drag ends, the overview ends
 #                   CLOSED and a later click reaches the client
 #   follow-mouse-N  keyboard focus is unchanged by an open and Escape close with the pointer
-#                   resting over another window, for follow_mouse 1 and 2 (O21)
+#                   resting over another window, for follow_mouse 0, 1 and 2 (O21)
 #   screenshot      a screenshot taken while open shows the overview (O9)
 #   socket2         openlayer>>bfcavaco-omaspaces, omaspaces>>opened, closelayer>> and
 #                   omaspaces>>closed reach a Socket2 client, once per open and close (O8)
@@ -362,6 +364,59 @@ sleep 0.3
 t1=$(acc_now)
 lv=$(since "$EV/clog-ptr.log" "$t0" "$t1" | grep -c ' ptr_leave ')
 acc_check leave "$([[ $lv -ge 1 ]]; echo $?)" "the client under the pointer got $lv pointer leaves over an open and close (§9.2: a leave at open)"
+# A button pressed before the open and held across it is the client's (input.hpp): its release
+# reaches that client, after a close as well as while open, and the leave of the open follows
+# that release; Hyprland logs no "release on a non-pressed button" (the T7 fuzz found one). One
+# vptr per hold (a pointer device gone releases its buttons); the middle button, as the left one
+# starts a drag on t6-ptr (--dnd) and the right one a popup.
+mark=$(acc_logmark)
+t0=$(acc_now)
+ptr down 274 sleep 2500 up 274 > /dev/null 2>&1 &
+vp=$!
+sleep 0.3
+open_kb || true
+sleep 0.3
+kb Escape > /dev/null 2>&1
+acc_waitstate CLOSED 3 > /dev/null
+tc=$(acc_now)
+wait "$vp" || true
+sleep 0.3
+t1=$(acc_now)
+ptr down 274 sleep 1200 up 274 > /dev/null 2>&1 &
+vp=$!
+sleep 0.3
+open_kb || true
+wait "$vp" || true
+sleep 0.3
+s_open=$(acc_state)
+kb Escape > /dev/null 2>&1
+acc_waitstate CLOSED 3 > /dev/null
+sleep 0.3
+t2=$(acc_now)
+read -r ha hb < <(python3 -I - "$EV/clog-ptr.log" "$t0" "$tc" "$t1" "$t2" <<'PY'
+import sys
+log, t0, tc, t1, t2 = sys.argv[1], *map(int, sys.argv[2:])
+ev = [(int(p[0]), p[1], " ".join(p[2:])) for p in (l.split() for l in open(log)) if len(p) > 1 and p[0].isdigit()]
+def mid(e): return e[1] == "button" and "button=274" in e[2]
+def seq(a, b):
+    out = []
+    for t, k, rest in ev:
+        if a <= t <= b and (k in ("ptr_leave", "ptr_enter") or mid((t, k, rest))):
+            out.append(("press" if "state=pressed" in rest else "release") if k == "button" else k.replace("ptr_", ""))
+    return out
+# after a close: press, then the release (after CLOSED), no leave between them
+a = seq(t0, t1)
+rel = [t for t, k, rest in ev if t0 <= t <= t1 and mid((t, k, rest)) and "state=released" in rest]
+ok_a = a[:2] == ["press", "release"] and a.count("press") == 1 and a.count("release") == 1 and rel and rel[0] > tc
+# while open: press, release, then the leave
+b = seq(t1, t2)
+ok_b = b[:3] == ["press", "release", "leave"] and b.count("press") == 1 and b.count("release") == 1
+print(("ok" if ok_a else "bad") + ":" + ",".join(a or ["none"]), ("ok" if ok_b else "bad") + ":" + ",".join(b or ["none"]))
+PY
+)
+nb=$(tail -n +$((mark + 1)) "$LOGS/hyprland.stdout.log" 2> /dev/null | grep -ac 'release on a non-pressed button')
+acc_check held-button "$([[ $ha == ok:* && $hb == ok:* && $s_open == OPEN && $nb == 0 ]]; echo $?)" \
+  "middle button held from before the open, released after the close: ${ha#*:} (want press, release after CLOSED, no leave between); released while open: ${hb#*:} (want press, release, leave; state then $s_open); Hyprland's 'release on a non-pressed button': $nb"
 # grabbing popup
 ptr click right > /dev/null 2>&1
 sleep 0.4
@@ -403,13 +458,13 @@ acc_check dnd "$([[ $started -ge 1 && $ended -ge 1 && $s_end == CLOSED && $later
   "drag started: $started; state after Alt+Up during the drag: $s_dnd; drag ended: $ended; final state $s_end; buttons of a later click: $later; Hyprland alive: $alive"
 restore
 
-# ---- follow_mouse 1 and 2: keyboard focus after an open and close ---------------------------
+# ---- follow_mouse 0, 1 and 2: keyboard focus after an open and close -------------------------
 hc eval 'hl.config({ cursor = { no_warps = true } })' > /dev/null
 read -r fx fy <<< "$(center_of t6-fm)"
 waddr=$(hc -j clients | python3 -c 'import json,sys
 for c in json.load(sys.stdin):
     if c["class"] == "live-web-36": print(c["address"]); break')
-for fm in 1 2; do
+for fm in 0 1 2; do
   hc eval "hl.config({ input = { follow_mouse = $fm } })" > /dev/null
   hc dispatch 'hl.dsp.focus({ workspace = 36 })' > /dev/null
   sleep 0.6
