@@ -4,7 +4,7 @@
 # through run-client.sh (whose tools refuse any socket but the nested one).
 #
 # A test calls, in order:
-#   acc_init T5 "$@"            parses SO [--quick|--full] [--keep], names the instance
+#   acc_init T5 "$@"            parses SO [--quick|--full], names the instance
 #                               <prefix>-t5-<pid> (prefix: ACC_PREFIX, default "tests"), sets the
 #                               evidence folder $EV = <instance>/out/accept-t5 and a trap that
 #                               always stops the instance
@@ -25,14 +25,14 @@ T="$HOME/.cache/omaspaces-native/tools"
 REFRESH_MS=16.68
 HZ=59.951
 
-ACC_T="" SO="" MODE=quick KEEP=0 EV="" INST="" ACC_STARTED=0
+ACC_T="" SO="" MODE=quick EV="" INST="" ACC_STARTED=0
 ACC_NPASS=0 ACC_NFAIL=0 ACC_NREL=0 ACC_T0=0
 
 acc_now() { python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_MONOTONIC))'; }
-acc_log() { echo "INFO $ACC_T $*"; [[ -n $EV ]] && printf 'INFO\t%s\t%s\n' "$ACC_T" "$*" >> "$EV/checks.tsv"; }
+acc_log() { echo "INFO $ACC_T $*"; [[ -n $EV && -d $EV ]] && printf 'INFO\t%s\t%s\n' "$ACC_T" "$*" >> "$EV/checks.tsv"; return 0; }
 acc_line() {  # STATUS NAME DETAIL
   printf '%-8s %s.%s %s\n' "$1" "$ACC_T" "$2" "$3"
-  [[ -n $EV ]] && printf '%s\t%s.%s\t%s\n' "$1" "$ACC_T" "$2" "$3" >> "$EV/checks.tsv"
+  [[ -n $EV && -d $EV ]] && printf '%s\t%s.%s\t%s\n' "$1" "$ACC_T" "$2" "$3" >> "$EV/checks.tsv"
   return 0
 }
 acc_pass() { ACC_NPASS=$((ACC_NPASS + 1)); acc_line PASS "$1" "${2:-}"; }
@@ -45,7 +45,9 @@ acc_check() {  # NAME OK(0|1) DETAIL: PASS when OK is 0 (a shell status), else F
 acc_stop() {
   (( ACC_STARTED )) || return 0
   ACC_STARTED=0
-  HARNESS_INSTANCE=$INST "$HS/stop.sh" > "$EV/stop.log" 2>&1 || true
+  local log=/dev/null   # the evidence folder may not exist yet (a scene that failed to start)
+  [[ -n $EV ]] && mkdir -p "$EV" 2>/dev/null && log="$EV/stop.log"
+  HARNESS_INSTANCE=$INST "$HS/stop.sh" > "$log" 2>&1 || true
   if pgrep -f -- "omaspaces-harness/$INST/" > /dev/null 2>&1; then
     acc_line FAIL stop "processes of instance $INST are left: $(pgrep -f -- "omaspaces-harness/$INST/" | tr '\n' ' ')"
     ACC_NFAIL=$((ACC_NFAIL + 1))
@@ -53,7 +55,7 @@ acc_stop() {
 }
 acc_error() {
   echo "ERROR $ACC_T $*"
-  [[ -n $EV ]] && printf 'ERROR\t%s\t%s\n' "$ACC_T" "$*" >> "$EV/checks.tsv"
+  [[ -n $EV && -d $EV ]] && printf 'ERROR\t%s\t%s\n' "$ACC_T" "$*" >> "$EV/checks.tsv"
   acc_stop
   exit 2
 }
@@ -72,8 +74,7 @@ acc_init() {  # TEST-ID args...
     case "$a" in
       --quick) MODE=quick ;;
       --full) MODE=full ;;
-      --keep) KEEP=1 ;;
-      -*) echo "usage: $(basename "$0") PLUGIN.so [--quick|--full] [--keep]" >&2; exit 2 ;;
+      -*) echo "usage: $(basename "$0") PLUGIN.so [--quick|--full]" >&2; exit 2 ;;
       *) SO=$a ;;
     esac
   done
@@ -257,6 +258,34 @@ acc_shot() { "$HS/shot.sh" "$1" "$2" -t ppm > /dev/null 2>&1 || return 1; [[ -s 
 # pixdiff A B [ARGS...]: prints its line
 acc_pixdiff() { "$T/pixdiff" "$@"; }
 acc_field() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" <<< "$2" | head -n1; }   # KEY LINE -> value
+
+# The nested Hyprland's log: a mark (its line count) and the error lines since a mark, without
+# the noise every harness instance has (no pointer or keyboard device yet, wtype, config watcher,
+# surface enter on a removed output).
+acc_logmark() { wc -l < "$LOGS/hyprland.stdout.log" 2>/dev/null || echo 0; }
+acc_logerrs() {  # MARK -> "count<TAB>distinct lines (up to 6, ' | ' separated)"
+  tail -n +$(( ${1:-0} + 1 )) "$LOGS/hyprland.stdout.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
+    | grep -aE '(ERR|CRIT)( from aquamarine)? \]|\[omaspaces\].*(error|fault|broken|watchdog|fail)' \
+    | grep -avE 'setPointerFocus without a valid pointer|setKeyboardFocus without a valid keyboard|No keyboard on bound wl_keyboard|CConfigWatcher|CWLSurfaceResource::enter' \
+    | cut -c1-200 | sed -E 's/[0-9a-fx]{8,}/N/g' | sort | uniq -c | sort -rn \
+    | awk '{ n += $1; if (k++ < 6) { $1 = $1 "x"; l = l (l ? " | " : "") $0 } } END { printf "%d\t%s\n", n + 0, l }'
+}
+
+# The plugin's own idea of a clean, closed state (the dump): CLOSED, no input held, no seat
+# grab, none of our key handlers in the stack, no cursor override, nothing pending, not broken.
+# Prints "clean" or "NOT CLEAN key=value ...".
+acc_clean() {
+  acc_dump 2>/dev/null | python3 -c 'import re, sys
+t = sys.stdin.read()
+lines = [l for l in t.splitlines() if l.startswith(("state=", "selection", "input "))]
+if not lines:
+    print("NOT CLEAN no dump"); sys.exit()
+kv = dict(re.findall(r"(\w+)=(\S+)", "\n".join(lines)))
+want = {"state": "CLOSED", "held": "0", "seat_grab": "0", "our_grab": "0", "ours_in_stack": "0", "owned_keys": "0",
+        "owned_by_us": "0", "cursor_override": "-", "closed_pending": "0", "broken": "0", "taken_buttons": "0"}
+bad = ["%s=%s" % (k, kv.get(k)) for k, v in want.items() if kv.get(k) != v]
+print("clean" if not bad else "NOT CLEAN " + " ".join(bad))'
+}
 
 # Crash reports and faults since the start of the test.
 acc_health() {  # NAME: no crash report, Hyprland alive, no fault/broken/watchdog in the timing log

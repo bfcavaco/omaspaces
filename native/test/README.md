@@ -1,0 +1,163 @@
+# Omaspaces native: tests
+
+Everything here runs in nested harness instances (`harness/`, see
+`harness/README.md`), never in the live session: compositor calls go through the
+harness's guarded `hctl.sh`, clients and input tools through `run-client.sh`,
+whose tools refuse any socket but the nested one. Builds, logs, recordings and
+screenshots go to `~/.cache/`, never into the repository.
+
+| Path | What |
+|---|---|
+| `smoke.sh PLUGIN.so` | the per-build smoke test (design §11.4); `load.sh` runs it before the first live load of a new build id |
+| `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2): T1 ... T9, one after another |
+| `t1_latency.sh` ... `t8_perf.sh` | the acceptance tests T1 ... T8, each `PLUGIN.so [--quick\|--full]` |
+| `t9_load.sh [--fake] [--real] [--symgate]` | T9: build, load and recovery of the current tree (`load.sh`, `unload.sh`, `symgate.sh`) |
+| `lib/acc.sh` | the code T1 ... T8 share (instance, scene, load, checks, report) |
+| `harness/` | the nested Hyprland harness and its scenes |
+| `tools/` | the test clients and analysers (`tools/README.md`) |
+| `pages/` | local pages for the browser windows of the scenes |
+
+## Running
+
+```sh
+so=$(native/build.sh)                              # prints the build's path
+native/test/accept.sh "$so" --quick                # all of T1 ... T9, the short counts
+native/test/accept.sh "$so" --full                 # the counts of §11.2
+native/test/accept.sh "$so" --only T4,T7           # some of them
+native/test/t5_handover.sh "$so" --quick           # one test on its own
+```
+
+Each of T1 ... T8 starts its own fresh 3-output instance,
+`<prefix>-t<n>-<pid>` (prefix `ACC_PREFIX`, default `tests`), loads the build
+with `debug_timing = 1`, runs, analyses, and stops the instance (also when it is
+interrupted: an EXIT trap stops it, and a test fails if a process of its
+instance is left). `accept.sh` runs them one at a time, so at most one instance
+of the suite is up. T9 uses the work folder `~/.cache/omaspaces-native/t9-<prefix>`
+and the instance `<prefix>-t9` under `accept.sh` (`T9_CACHE`,
+`T9_HARNESS_INSTANCE`); on its own, `~/.cache/omaspaces-native/t9` and
+`scripts`. Other agents' and people's instances are never touched: every tool
+addresses one instance by name.
+
+`--quick` (the default) runs fewer repetitions per check; `--full` uses the
+counts of design §11.2 (50 T1 presses, 20 runs per T4 gap, 20 T2 runs, 1000 T7
+fuzz key steps, ...). Both run every check of T1 ... T8; under `--quick`, T9
+runs its fake and symgate parts only (`--full`: also the real part, with its 20
+successive build ids).
+
+## Reading the results
+
+Every test prints one line per check, and `accept.sh` adds a table:
+
+```
+INFO T4 instance tests-t4-2570057, scene m1, mode quick, build omaspaces-native-fcead38d6c1d.so
+PASS     T4.double-0-end 2/2 runs end CLOSED in time; end-to-limit worst -27.7 ms; end ms 3.2..5.7; e0 0.997
+FAIL     T6.leave the client under the pointer got 0 pointer leaves over an open and close (§9.2: a leave at open)
+RELATIVE T8.blur1-mosaic mon 1: 0/116 at 1x (0.0%), max 48.1 ms; ... (want >= 99.5% at 1x)
+SUMMARY T4 pass=42 fail=0 relative=0 seconds=34 evidence=/home/.../tests-t4-2570057/out/accept-t4
+```
+
+* `PASS` / `FAIL`: judged against the design's limit.
+* `RELATIVE`: measured and reported, not judged, because the headless harness
+  cannot answer it: frames are paced by aquamarine's headless timer and the
+  plugin's `presented` event comes at the commit, about one refresh before the
+  vblank it predicted (absolute latency, the prediction error of O24); the
+  nested compositor is slower than a real session once the scene is loaded
+  (frame pacing, client and browser frame rates, render time); GPU time is not
+  measured in M1. These numbers are compared between builds, and the absolute
+  ones are confirmed on real page flips (§11.3, a second VT). A check that is
+  judged when the harness keeps up turns RELATIVE only when it does not (T3's
+  rates below 57 frames per second, T2's intervals when the closed baseline
+  misses refreshes too).
+* `INFO`: context (active workspaces, the instance, a baseline).
+* `ERROR`: the test could not run (the scene did not start, the build did not
+  load, a client did not map); no verdict. Status 2.
+* `SUMMARY`: the counts, the time and the evidence folder.
+
+Exit status: 0 when nothing failed, 1 on a FAIL, 2 when the test could not run.
+`accept.sh` exits 1 when any test failed or errored, and writes its log to
+`~/.cache/omaspaces-native/accept/<date>-<mode>.log`.
+
+Evidence: `~/.cache/omaspaces-harness/<instance>/out/accept-t<n>/` has
+`checks.tsv` (every line above), `scene.log`, `load.log`, `stop.log`, the
+analysis' raw lines in `summary.txt` (T1, T2, T3, T8), and each test's own files
+(listed in its header).
+The instance folder also keeps the nested Hyprland's log
+(`logs/hyprland.stdout.log`), every client's output (`logs/client-<name>.log`),
+the plugin's timing log (`xdg/state/omaspaces/timing.log`) and crash reports
+(`xdg/cache/hyprland/`). Instance folders stay after the run (their processes
+are stopped); remove old ones by hand.
+
+## The tests
+
+| Test | Design | Scene | What | `--quick` / `--full` |
+|---|---|---|---|---|
+| T1 `t1_latency.sh` | R1 | m1 + a 60 fps mpv on 11 and 31 | Alt+Up at random phases: cold after a load, cold after a config reload, idle (clients frozen), busy (a flip pending everywhere); frames, the first frame after the key, its e, latency (RELATIVE) | presses 1+1+6+6 / 3+3+25+25 |
+| T2 `t2_smooth.sh` | R1, O24 | m1 + a floating conflog | open, 2 s mosaic, close; double presses 50/100/150 ms; intervals over 1.5 refreshes against a closed baseline, delta-e at the predicted times, prediction error (RELATIVE) | 4 / 20 runs of each |
+| T3 `t3_live.sh` | R3 | live (Chrome) + mpv, a counter, conflogs | hidden clients keep drawing while open: first commit after the key, mpv rate and drops, conflog rates, `suspended` configures, the browser's first frame and rate (RELATIVE), a pass-through switch and a window move while open; a light phase at full rate | 3 / 10 opens (+2 light) |
+| T4 `t4_double.sh` | R4 | m1, frozen | a second press at 0 ... 300 ms and triple presses: end state in time, screen equal to the reference, nothing drawn after CLOSED, e continuous | 2 / 20 runs per case |
+| T5 `t5_handover.sh` | R5, §9.4 | live-light, frozen | the last overview frame against the first plain frame (framecap), with and without a switch; the cover; no nested pre-blur; a moved workspace | 4-10 / 10-24 runs per case |
+| T6 `t6_input.sh` | R7, O8, O9, O21, O22 | live-light + bind stand-ins | stand-in binds while open, the overview's keys, no keys to clients, lone Alt, tile clicks per board, clicks that must not commit, titlebar buttons, pointer lock, grabbing popup, pointer leave, drag and drop, follow_mouse 1 and 2, screenshot, Socket2 events | first two and last tile / every tile |
+| T7 `t7_robust.sh` | §10 | live-light + a conflog | in CLOSED, OPENING, OPEN and CLOSING: an overlay layer, a window close, a workspace destroyed, a reload, a lock, an unload, an output removed; then clean state after each; wrong option types; seeded key and pointer fuzz; Hyprland exiting while open | fuzz 250+50 / 1000+200 steps |
+| T8 `t8_perf.sh` | R6 | live + foot windows: 3 per workspace on 11-17, 21-27, 31-37 | backdrop_blur 1 and 2: the plugin's draw CPU (judged), intervals, mosaic pacing, summed render time, GPU (RELATIVE) | 5 cycles + 4 s / 20 cycles + 10 s |
+| T9 `t9_load.sh` | §11.2 T9 | fake worlds; instance `scripts` | every branch of `load.sh` and `unload.sh`, real loads and unloads in a nested instance, 20 successive ids, the crash-loop guard, `symgate.sh` | fake + symgate / all |
+
+Each script's header lists its checks and evidence files in detail.
+
+Scenes (`acc_scene`): `m1` (`harness/scene-m1.sh`: 3 outputs, 5 tiles each,
+light: 60 frames per second in the harness), `live` (`harness/scene-live.sh`:
+the user's session's options, workspaces, windows and shell layer stand-ins,
+with Chrome on an isolated profile under the instance folder) and `live-light`
+(the same without the browser). A test adds rules and clients with a Lua file
+(`acc_extra`), kept in the instance folder.
+
+## Writing a test
+
+```sh
+source "$(dirname "$(readlink -f "$0")")/lib/acc.sh"
+acc_init T5 "$@"                       # SO [--quick|--full]; instance, $EV, the EXIT trap
+extra=$(acc_extra t5 <<'LUA'
+hl.window_rule({ name = "t5-x", match = { class = "^t5-x$" }, workspace = "14 silent" })
+LUA
+)
+acc_scene live-light "$extra"          # starts the instance
+client t5x "$T/conflog" --app-id t5-x --log "$EV/x.log"
+acc_load                               # the build, debug_timing = 1, must start CLOSED
+kb alt+up; acc_waitstate OPEN 3        # vkbd steps; polls the plugin's state
+...
+acc_pass NAME "detail"                 # or acc_fail, acc_rel, acc_log, acc_error
+acc_health health                      # no crash, Hyprland alive, no fault in the timing log
+acc_done                               # summary, stop, exit status
+```
+
+Helpers (see `lib/acc.sh`): `hc` (hctl.sh), `kb` (vkbd), `ptr`, `click`,
+`move` (vptr through `input.sh`), `client` / `client_stop` (run-client.sh),
+`acc_opt` (an option at runtime), `acc_state`, `acc_waitstate`, `acc_dump`,
+`acc_clean` (the dump holds no input, grab, handler or override),
+`acc_logmark` / `acc_logerrs` (new ERR lines in the nested log, known harness
+noise filtered), `acc_freeze` / `acc_thaw` (SIGSTOP the scene's clients),
+`acc_shot` / `acc_pixdiff`, `acc_tile` / `acc_tile_center` (tile geometry from
+the dump), `acc_wait_class`, `acc_active`, `acc_now` (`CLOCK_MONOTONIC` ns, the
+timing log's clock).
+
+Rules the tests keep, and pitfalls they work around:
+
+* Never type into a shell: scene terminals run `cat` or a counter, and keys go
+  to `conflog` windows.
+* Read the timing log at least 0.3 s after the events: the plugin flushes it
+  250 ms after a write.
+* Judge frame timing at the plugin's predicted times (`begin t=`), not at the
+  headless `presented` times (see RELATIVE above).
+* Frame rates in the harness: scene m1 60 frames per second; the live scene
+  about 31 while the overview is open with Chrome; T8's 63-window scene 22-25.
+  In the loaded live scene, hidden shm clients (foot, conflog) get a frame
+  callback on about half of their output's frames and mpv (dmabuf) on 98 %; at
+  60 frames per second all of them get one on every frame.
+* Pointer input must be a valid sequence: Hyprland logs an ERR for a press of a
+  held button or a release of a free one (T7's fuzz generates only valid ones).
+* Hyprland's Lua config takes a boolean for an integer option (`true` is 1), so
+  a type test must use a string or a table.
+* `WAYLAND_DEBUG=client` stamps lines with the wall-clock time of day
+  (`CLOCK_REALTIME`): convert with the offset between `CLOCK_REALTIME` and
+  `CLOCK_MONOTONIC` before comparing with the timing log (T3 does).
+* One instance at a time per runner, named with its prefix; stop it on every
+  path (`acc_done`, `acc_error` and the EXIT trap do).

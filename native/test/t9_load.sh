@@ -16,10 +16,11 @@
 #            test (fail, inconclusive, timeout, pass, once per id), one instance (already
 #            listed, unknown path, replacement, an old build that stays), the load check, and
 #            the plumbing (no instance, the lock, the ERR trap, log rotation); and unload.sh.
-#   real     load.sh and unload.sh against the nested harness instance "scripts" only: hyprctl
-#            is a wrapper around the harness's guarded hctl.sh that refuses any other instance,
-#            notifications go to a log, and the smoke test is a logging stand-in (smoke.sh
-#            starts its own harness instance; run it on its own). The gates are the real ones
+#   real     load.sh and unload.sh against the nested harness instance "scripts" (or
+#            $T9_HARNESS_INSTANCE) only: hyprctl is a wrapper around the harness's guarded
+#            hctl.sh that refuses any other instance, notifications go to a log, and the smoke
+#            test is a logging stand-in (smoke.sh starts its own harness instance; run it on
+#            its own). The gates are the real ones
 #            (/proc, readelf, pkg-config, version.h). A fresh load, an already listed build,
 #            open and close, unload.sh, the same id again, version.h mismatches on a running
 #            compositor, N successive ids (RSS, threads, fds), black-box checks for a stale
@@ -33,6 +34,8 @@
 # the successive ids, build.sh with OMASPACES_BUILD_SALT=t9-<n> (the same sources under another
 # id), one output folder per id in ~/.cache/omaspaces-native/t9/ids.
 # Work files and the summary: ~/.cache/omaspaces-native/t9/run (replaced at every run).
+# T9_CACHE (a folder under ~/.cache) replaces ~/.cache/omaspaces-native/t9 and
+# T9_HARNESS_INSTANCE the instance name (accept.sh: t9-tests and tests-t9).
 # Exit status: 0 every case passed; 1 a case failed; 2 bad arguments or a missing tool.
 set -uo pipefail
 
@@ -40,7 +43,10 @@ NATIVE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 HS="$NATIVE/test/harness"
 SELF="$(readlink -f "$0")"
 REAL_HOME="${HOME:?}"
-T9C="$REAL_HOME/.cache/omaspaces-native/t9"
+# T9_CACHE and T9_HARNESS_INSTANCE (environment) let a runner keep its own work folder and harness
+# instance (accept.sh: ~/.cache/omaspaces-native/t9-tests and "tests-t9"), apart from other runs.
+T9C="${T9_CACHE:-$REAL_HOME/.cache/omaspaces-native/t9}"
+[[ $T9C == "$REAL_HOME/.cache/"* && $T9C != *..* ]] || { echo "t9_load.sh: T9_CACHE must be under $REAL_HOME/.cache" >&2; exit 2; }
 W="$T9C/run"
 PKGS="pixman-1 libdrm hyprland pangocairo libinput libudev wayland-server xkbcommon aquamarine hyprutils hyprlang hyprgraphics"
 
@@ -61,7 +67,8 @@ for t in jq flock timeout awk sed g++ pkg-config readelf nm python3 pgrep stat; 
   command -v "$t" > /dev/null || { echo "t9_load.sh: $t not found" >&2; exit 2; }
 done
 
-export HARNESS_INSTANCE=scripts
+export HARNESS_INSTANCE=${T9_HARNESS_INSTANCE:-scripts}
+[[ $HARNESS_INSTANCE =~ ^[a-z][a-z0-9-]{0,31}$ ]] || { echo "t9_load.sh: bad T9_HARNESS_INSTANCE" >&2; exit 2; }
 unset HARNESS_EXTRA HARNESS_DIR OMASPACES_BUILD_SALT   # the main build is the tree's own id
 # shellcheck source=harness/lib.sh
 source "$HS/lib.sh"          # H, STATE, LOGS, OUT, XDGR, RUNTIME, HYPR_CONF, pid_is, read_state
@@ -879,7 +886,7 @@ rl() {  # SCRIPT [VAR=value]...: native/SCRIPT against the nested instance with 
   RC=$?
 }
 bcase() { CASE="real-$1" PROB=() RC=""; : > "$BF/notify.log"; : > "$BF/hyprctl.log"; : > "$BF/build.log"; : > "$BF/smoke.log"; : > "$W/tripwire.log"; }
-bstart() {  # the "scripts" instance, 1 output; one retry (start.sh can misjudge a Hyprland not yet exec'ed)
+bstart() {  # the T9 instance ("scripts"), 1 output; one retry (start.sh can misjudge a Hyprland not yet exec'ed)
   local i
   for i in 1 2; do
     if HARNESS_NO_KEEPER=1 HARNESS_EXTRA="$W/b/extra.lua" "$HS/start.sh" 1 >> "$W/b/start.log" 2>&1; then   # its own keeper
