@@ -168,6 +168,93 @@ Rules the tests keep, and pitfalls they work around:
 * One instance at a time per runner, named with its prefix; stop it on every
   path (`acc_done`, `acc_error` and the EXIT trap do).
 
+## Runs on build b6cc855d78ad (2026-12-08)
+
+The final acceptance of main (`docs/status.md`, "Final acceptance"): the sources
+of commit 4829b62 (Round A, M3a and M2 with the review fixes) built without a
+salt, one instance at a time (`acb-t<n>-<pid>`), no other nested Hyprland on the
+host. **The host was contended**: from 21:07 an ollama `llama-server` (not ours,
+not stopped) ran a language model on the GPU (54 of 54 layers offloaded) in
+bursts of requests, the load average rose to 4-9 of 12 cores, and the live
+session drew about as much GPU time as the nested instance under test.
+`accept.sh --full` with every test: 27 min 26 s
+(`~/.cache/omaspaces-native/accept/20261208-205415-full.log`). Counts are pass /
+fail / relative and the seconds each test took:
+
+| Test | `--full` |
+|---|---|
+| T1 | 13 / 0 / 4, 91 s |
+| T2 | 4 / 0 / 4, 99 s |
+| T3 | 12 / 1 / 2, 64 s (\*) |
+| T4 | 42 / 0 / 0, 276 s |
+| T5 | 19 / 0 / 1, 98 s |
+| T6 | 23 / 0 / 0, 99 s |
+| T7 | 36 / 0 / 0, 202 s |
+| T8 | 3 / 0 / 8, 100 s (\*\*) |
+| T10 | 35 / 3 / 1, 29 / 4 / 6, 22 / 0 / 17 (contended), 243 s (\*\*) |
+| T9 | 75 / 0 / 0, 153 s (fake, real, symgate) |
+| T11 | 36 / 0 / 0, 76 s |
+| T12 | 17 / 0 / 1, 145 s |
+
+On the same build: `smoke.sh` passes (12 checks); `review_regress.sh`, 11 of
+11. Then an interleaved A/B of T10, T8 and T3 `--full` against Round A's
+`ce8873bc3c48`, two rounds with the order swapped (instances
+`acb-t10-<pid>`, `acb-t8-<pid>`, `acb-t3-<pid>`), with the ollama requests taken from its
+journal to tell contended stretches from quiet ones:
+
+(\*) **T3.mpv-first is a check at the edge of its limit, not a regression.**
+One open of ten: 39.7 ms against 33.4 (before the ollama load). mpv's first
+commit comes exactly one of its own frames (16.7 ms) after the first frame
+callback it gets, in every open of every build, so the check leaves the
+compositor one refresh; the callback goes out from `live::pump` at the toggle,
+code unchanged since Round A. In the A/B, Round A's build failed the same check
+in both runs (34.6 and 37.5 ms) and this build passed both (worst 32.3 and
+32.2 ms). The other T3 failures of the A/B (mpv-drops, conflog-closed) came in
+the contended opens of both builds.
+
+(\*\*) **T10 and T8 failed only where the GPU was contended.** T10's first
+attempt: its quiet cases had 3 late intervals in 5623; its failing
+`intervals-switch` (101/822) and `intervals-closing` came from the
+`switch-open` and `switch-close` cases, which ran during a 47 s request (101 of
+139 intervals late); the second and third attempts were mostly contended (the
+third was judged contended by T10 itself, load average 6.6-7.2). In the A/B,
+the one run with no request during it was this build's: 38 / 0 / 1, 5 late
+intervals in 6043, as Round A's acceptance (38 / 0 / 1, 1 in 6028); each other
+run, of either build, failed or went RELATIVE in the stretches that overlapped
+requests. T8 (first run in `--full`; Round A ran `--quick` only): in the
+quiet stretches the open-close cycles had 11/844, 38/1559 (29 of them in one
+burst in one cycle) and 12/2081 late intervals with this build and 5/2824 with
+Round A's, the mosaics 0 late with both; the contended stretches had 20-70 %
+late with both builds. This build's first cycle after the load had 3-5
+intervals of 96-126 ms: the first open after a load, which builds the frosts
+and every picture in its first frame (`docs/status.md`, "M2 review fixes",
+open).
+
+Against `ce8873bc3c48` and `57f6883e9865` (the runs below), uncontended:
+
+* T1: latencies within the noise (idle p50 2.9, 3.4, 4.2 ms against 2.6, 3.3,
+  4.6; busy p50 10.6, 9.7, 11.0 against 6.3, 11.1, 13.6; cold load p95 at most
+  21.8 ms).
+* T2 (scene m1): 0 intervals over 1.5 refreshes in 20 open-close runs, 1
+  (busy) in 20 double presses, mosaics 100 %, as before.
+* T3 (live scene, before the ollama load): mpv 59-60 commits per second while
+  open, 0-1 % frame-drop growth, the conflogs and foot 1.00 per frame, the
+  browser 60 fps p50, as Round A.
+* T4, T6, T7: every check passes as before (T7 36 / 0 / 0 in `--full`).
+* T5: the handover max 0 plain and 1 with a switch, the cover 1, as before.
+* T9: 75 of 75 (RSS per reload: median step 864 kB, against 672 kB for
+  Round A: the larger build).
+* T11 (reorder) and T12 (pictures): every check passes in `--full`; T12's text
+  tiles 37.15 / 42.31 / 42.18 dB, big-cards within 0.2 levels, nss-zoom 0 red
+  pixels, stale-anim 99 dB, 94 MB open.
+
+**Fractional scale, by hand** (not a test of the suite; the live monitors are
+two 3840x2160 at scale 1.5 and one 2560x1440 at 1): NESTED-1 and NESTED-3 set to
+3840x2160 at scale 1.5 in a live-light instance (`acb-tfs-<pid>`): open,
+arrows, Return, open and Escape work, no log error, no fault, the pictures are
+sharp and in place; the dump's picture memory is 184 MB with 13 pictures (94 MB
+at scale 1).
+
 ## Runs on build ce8873bc3c48 (2026-12-08)
 
 The acceptance run of Round A (`docs/status.md`, "Round A"): the sources of

@@ -1,15 +1,21 @@
-# Omaspaces native: runbook for the first live trial
+# Omaspaces native: runbook for the live trial
 
 This is the procedure for loading Omaspaces native into the user's own Hyprland
-session for the first time (design §15.3), measuring it on real page flips, and
-comparing it with the QML overview. The main session follows it. **Nothing in it
-runs without the user's explicit OK**, given in chat for this trial. Each step that
-touches the live session is marked **[OK]**. A yes to one step covers only that step.
+session (design §15.3), measuring it on real page flips, and comparing it with
+the QML overview. The main session follows it. **Nothing in it runs without the
+user's explicit OK**, given in chat for this trial. Each step that touches the
+live session is marked **[OK]**. A yes to one step covers only that step.
+
+This is the second trial. The first one ran `57f6883e9865` on the three monitors
+below and gave four complaints (`status.md`, "Round A"): the zoom of the active
+tile while navigating, pixelated tile images, no drag to swap tiles, and the
+frame rate of the zoom into a tile. This build carries the fixes: Round A, the
+native reorder (M3a) and the tile pictures (M2), with the review fixes.
 
 What is at stake: the plugin runs inside the compositor. If it crashes, Hyprland
 crashes with it, the session ends and **every open window closes**. The build
-passed every test the nested harness can run (`status.md`), but it has never run
-in the live session.
+passed every test the nested harness can run (`status.md`, "Final acceptance"),
+but this id has never run in the live session.
 
 What the trial changes, and what it does not:
 
@@ -27,10 +33,11 @@ main session's Bash tool qualifies: it has the session's
 
 | | |
 |---|---|
-| build id | `57f6883e9865` (`~/.local/lib/hyprland/omaspaces-native-57f6883e9865.so`) |
-| sources | `native/src` as committed in 76d5627 and unchanged since (later commits touch docs and tests only) |
+| build id | `b6cc855d78ad` (`~/.local/lib/hyprland/omaspaces-native-b6cc855d78ad.so` once §1's `build.sh` has built it) |
+| sources | `native/src` as committed in 4829b62 and unchanged since (later commits touch docs and tests only) |
 | Hyprland | 0.57.2, commit `11cbc6c5`, `hyprland 0.57.2-12`, aquamarine 0.16.0, hyprutils 0.14.4, hyprlang 0.6.8, hyprgraphics 0.7.0, hyprcursor 0.1.14 |
-| harness results | `docs/status.md`, all on this id: the smoke test, T9 (75/75), `accept.sh --full` (T1-T9, no failure) and `review_regress.sh` (11/11). T9 runs `load.sh` and `unload.sh` (steps 2 and 8) against a nested instance. Steps 3-5 were dry-run in nested instances: the binds of step 3 and their QML fallback, the health check, `debug_timing` on and off, the marks and `trial_report.py` |
+| harness results | `docs/status.md` ("Final acceptance") and `test/README.md` ("Runs on build b6cc855d78ad"), all on this id: the smoke test, `accept.sh --full` (T1-T12, T9 with all its parts) and `review_regress.sh`. T9 runs `load.sh` and `unload.sh` (steps 2 and 8) against a nested instance. Steps 3-5 were dry-run in nested instances for the first trial and are unchanged |
+| monitors | the three of `~/.config/hypr/monitors.lua`, left to right: LG HDR 4K, 3840x2160 at 60 Hz, scale 1.5; BenQ SW270C, 2560x1440 at 59.951 Hz, scale 1; LG UltraFine, 3840x2160 at 60 Hz, scale 1.5. All three are 2560x1440 logical. The harness runs three 2560x1440 outputs at scale 1 only. The two scale-1.5 monitors render 3840x2160 pixels, so their tile pictures and buffers are 2.25 times the harness's (design risk 11); fractional scale is M4 (design §12): no test of the suite covers it, and one nested run checked it by hand (open, arrows, Return, Escape at 3840x2160 scale 1.5: no error, sharp pictures; `status.md`, "Final acceptance") |
 
 ## 1. Preconditions
 
@@ -48,13 +55,17 @@ read-only:
 ```sh
 cd ~/Work/OMASPACES
 git status --short native                       # must print nothing
-native/build.sh                                 # must print .../omaspaces-native-57f6883e9865.so
-                                                # (and "symgate: OK"); it compiles nothing then
+native/build.sh                                 # must print .../omaspaces-native-b6cc855d78ad.so
+                                                # (and "symgate: OK"); the first run compiles it into
+                                                # ~/.local/lib/hyprland (about a minute), later runs
+                                                # compile nothing
 hyprctl -j version | jq -r '.tag, .abiHash'     # v0.57.2 and 11cbc6c5..._aq_0.16_hu_0.14_hg_0.7_hc_0.1_hlg_0.6
 pacman -Q hyprland                              # hyprland 0.57.2-12
-hyprctl plugin list                             # hyprbars only: no omaspaces-native
-ls ~/.local/state/omaspaces 2>/dev/null         # absent; or, from an earlier trial: no strike for this id
-cat ~/.local/state/omaspaces/strikes 2>/dev/null
+hyprctl -j monitors | jq -r '.[] | "\(.name) \(.width)x\(.height)@\(.refreshRate) scale \(.scale)"'   # the three of §0
+hyprctl plugin list                             # hyprbars, and omaspaces-native 57f6883e9865 if the
+                                                # first trial's load is still there (no logout since)
+cat ~/.local/state/omaspaces/session 2>/dev/null   # "loaded 57f6883e9865 <instance> ..." in that case
+cat ~/.local/state/omaspaces/strikes 2>/dev/null   # no line b6cc855d78ad
 ```
 
 Stop and report instead of loading if any of these differ:
@@ -64,7 +75,10 @@ Stop and report instead of loading if any of these differ:
   and `native/test/accept.sh SO --full` (see `status.md`).
 - **Another Hyprland**, or an update installed but the session not restarted
   since. `load.sh`'s staleness gates refuse that case anyway.
-- **A build already loaded**, or a strike for `57f6883e9865`.
+- **A strike for `b6cc855d78ad`**, or a build of ours loaded that `ST/loaded-path`
+  does not name for this instance (loaded by hand). The first trial's
+  `57f6883e9865`, loaded by `load.sh` in this session, is fine: step 2 unloads it
+  before it loads the new id (`load.sh`, step 6).
 
 Also, before loading:
 
@@ -95,8 +109,8 @@ No environment variable is needed: `load.sh` takes the instance from
 `HYPRLAND_INSTANCE_SIGNATURE`, and every other default is the real login's
 (its header lists them). In about 20-30 s it:
 
-1. takes its lock (`ST/load.lock`); the crash-loop guard has nothing to judge yet
-   (no `ST/session`);
+1. takes its lock (`ST/load.lock`); the crash-loop guard has nothing to judge
+   (no `ST/session`, or the first trial's marker for this same instance);
 2. checks the kill switch (`ST/native-disabled`);
 3. runs the staleness gates: the running compositor is `/usr/bin/Hyprland`, not
    deleted, with the same build-id, `abiHash` and library versions as the headers;
@@ -104,17 +118,18 @@ No environment variable is needed: `load.sh` takes the instance from
 5. runs the smoke test once for this id (`test/smoke.sh`, about 15 s): a hidden,
    nested headless sway and Hyprland, with nothing on screen. A pass goes to
    `ST/smoke-ok`;
-6. loads it with `hyprctl plugin load`, checks that the plugin list shows
-   `57f6883e9865`, and writes `ST/session` (`loaded 57f6883e9865 <instance> ...`)
-   and `ST/loaded-path`.
+6. unloads the first trial's `57f6883e9865` if this instance still has it (the
+   path in `ST/loaded-path`), loads the new build with `hyprctl plugin load`,
+   checks that the plugin list shows `b6cc855d78ad`, and writes `ST/session`
+   (`loaded b6cc855d78ad <instance> ...`) and `ST/loaded-path`.
 
 It notifies (notify-send) on every refusal and on the first load of an id. Exit
 status 0 also covers "refused by a rule", so check the result:
 
 ```sh
-hyprctl plugin list | grep -A3 omaspaces-native   # "... live workspace overview, build 57f6883e9865"
-hyprctl omaspaces state                           # {"open":false,"state":"CLOSED","broken":false,...,"build":"57f6883e9865",...}
-cat ~/.local/state/omaspaces/session              # loaded 57f6883e9865 <instance> <boot-id> <time>
+hyprctl plugin list | grep -A3 omaspaces-native   # "... live workspace overview, build b6cc855d78ad"
+hyprctl omaspaces state                           # {"open":false,"state":"CLOSED","broken":false,...,"build":"b6cc855d78ad",...}
+cat ~/.local/state/omaspaces/session              # loaded b6cc855d78ad <instance> <boot-id> <time>
 ```
 
 If `load.sh` refused, read `load.log`, report it, and **do not load by hand**.
@@ -160,8 +175,8 @@ hyprctl -j binds | jq -c '.[] | select((.key | ascii_upcase) == "UP" and (.modma
   the press, it falls back to the QML overview. The plugin declines while the
   session is locked, after it marked itself broken, while `render:direct_scanout`
   is on, and while the QML overlay is mapped.
-- Alt+Shift+Up always opens the QML overview, for comparison and for reorder,
-  remove and drag (not in M1).
+- Alt+Shift+Up always opens the QML overview, for comparison and for remove
+  (Delete; native in M3b). Reorder and drag are native in this build (M3a).
 
 **The guard (`qml_press`).** Hyprland 0.57.2 runs a Lua bind a second time, at
 the key's release, when its press dispatched `global`. A bind that only calls
@@ -199,6 +214,18 @@ The user drives. Suggested tour, at their pace:
   This machine draws the cursor in software.
 - **After every close:** the keyboard goes to the window that had it, the pointer
   works everywhere, and no key or button stays pressed.
+- **The first trial's four points.** Navigate with the arrows right after
+  Alt+Up and while open: the tile you leave shrinks back at once and the zoom
+  stays smooth (point 1). Small tiles should look sharp, like QML's thumbnails,
+  not pixelated (point 2; tile pictures, design §7.8). Drag a tile onto another
+  and use Shift+arrows to move the selected one (point 3; M3a, design §9.6).
+  Return on a tile: the zoom into it should keep the frame rate (point 4).
+  Watch these on the two scale-1.5 monitors as well as on the BenQ: the test
+  suite runs scale 1 only (§0).
+- **The Omasense cards.** In small tiles they are frosted from the tile's own
+  wallpaper, as in QML, and are a snapshot taken at the open (D11). In the tile
+  that zooms they stay live and frosted the same way; at full screen they must
+  match the desktop.
 
 A health check after a close (the plugin's own view of itself):
 
@@ -211,28 +238,36 @@ It prints 12 fields. Clean after a close is `state=CLOSED`, `cursor_override=-`,
 and 0 for all the others. `seat_grab` counts any client's grab, so check with no
 menu or popup open.
 
-Known M1 differences from QML. These are not bugs (design §8.5, `status.md`):
+Known differences from QML. These are not bugs (design §8.5, `status.md`):
 
 - the bar, dock and notifications stay above the overview and do not react while
   it is open (D1);
 - other monitors' tiles are dimmed, not greyed (D3);
-- windows are not clipped to their tile: a window hanging off its monitor
-  overflows the tile, and a fullscreen window has square corners (D4, O2);
+- a fullscreen window has square corners in its tile (O2);
 - fine text shimmers a little during the zoom (O26);
 - translucent windows in tiles blur against the desktop behind them, not against
   their tile;
 - after a switch, a cover hides the shell's wallpaper slide for about 330 ms;
 - a workspace switch by a bind while the overview is open moves the selection to
   the new active tile, where QML keeps the selected workspace;
-- reorder, remove and drag are QML-only until M3: use Alt+Shift+Up. Builds with
-  M3a (design §9.6) drag and Shift+arrow natively; remove stays QML's until M3b.
-  The native one refuses to move Omarchy's merged workspaces; QML does not, so
-  while a monitor is unplugged, do not reorder its merged workspaces in QML
-  (Omarchy would send the wrong content back to it). Keys during a drag differ
-  from QML on purpose but need your OK (design §8.5 D12): Escape cancels the
-  drag and keeps the overview open (QML closes, and the move still lands at the
-  release), Return is swallowed (QML switches and moves). Try both, and say
-  which you want.
+- the cards in small tiles do not animate until the next open (D11, as in QML);
+- a window with `no_screen_share` is a black box in its tile, and stays one in
+  the zooming tile until it is full screen: at the last frame of a close the box
+  turns into the window (D16, needs your OK);
+- reorder is native (drag and Shift+arrow, M3a): it renumbers workspaces
+  instead of moving windows (D15). Remove (Delete) stays QML's until M3b: use
+  Alt+Shift+Up for it (D14). Shift+arrows and drags are not taken during the
+  open's first 300 ms, where QML takes them (D17). The native one refuses to
+  move guests and Omarchy's merged workspaces (D13); QML does not, so while a
+  monitor is unplugged, do not reorder its merged workspaces in QML (Omarchy
+  would send the wrong content back to it). Keys during a drag differ from QML
+  on purpose but need your OK (D12): Escape cancels the drag and keeps the
+  overview open (QML closes, and the move still lands at the release), Return
+  is swallowed (QML switches and moves). Try both, and say which you want.
+
+Decisions taken for you that need your OK: D11 (the cards' frost), D12 (keys
+during a drag), D16 (`no_screen_share` in the zoom) and D17 (no reorder during
+the open).
 
 ## 5. Measure T1 and T8 on real page flips **[OK]**
 
@@ -252,16 +287,20 @@ R=native/test/tools/trial_report.py
 L=~/.local/state/omaspaces/timing.log
 OUT=~/.cache/omaspaces-native/trial/$(date +%Y%m%d-%H%M); mkdir -p "$OUT"
 hyprctl -j monitors | jq -r '.[] | "mon \(.id) = \(.name) \(.refreshRate) Hz"' > "$OUT/monitors.txt"   # the log's mon= ids
-HZ=$(hyprctl -j monitors | jq -r '.[0].refreshRate')                          # 59.951 here
+HZ=59.951                                                                     # the slowest of the three (§0)
 hyprctl eval 'hl.config({ plugin = { omaspaces = { debug_timing = 1 } } })'
 ```
 
 A configuration reload (a config or theme edit, a plugin load or unload) sets
 `debug_timing` back to the file's value, 0, and drops step 3's binds: run both
-again after one. This machine has one monitor (HDMI-A-1, 2560x1440 at
-59.951 Hz, monitor id 0 when this was written), so T8's "summed over the outputs"
-is that one output's render time; `monitors.txt` maps the log's `mon=` ids to
-names.
+again after one. This machine has three monitors (§0): two at 60 Hz and one at
+59.951 Hz. `trial_report.py` takes one rate for all, so use 59.951: a 60 Hz
+output's refresh is about 0.01 ms shorter, far below its limits. T8's "summed over
+the outputs" is the three outputs' render time summed per refresh. On three
+2560x1440 outputs at scale 1 the harness's p99 was 14.2 ms with
+`backdrop_blur` 1 (Round A, `status.md`), already over the 10 ms limit, and two
+of these outputs render 2.25 times the pixels: a `T8-render` FAIL is expected
+and is a result, not a stop. `monitors.txt` maps the log's `mon=` ids to names.
 
 Then three phases. Before and after each one, take a mark with
 `a=$(python3 -I $R --now)` and `b=$(python3 -I $R --now)`. The mark is
@@ -408,7 +447,7 @@ hyprctl omaspaces state                                                         
 tail -n 20 ~/.local/state/omaspaces/load.log                                                             # load.sh and unload.sh
 ```
 
-At load the plugin logs "Omaspaces native 57f6883e9865 loaded (state folder
+At load the plugin logs "Omaspaces native b6cc855d78ad loaded (state folder
 ...)". During use it logs nothing unless something is wrong. Expected
 exceptions:
 
@@ -431,7 +470,7 @@ hyprctl plugin list                  # no omaspaces-native
 ```
 
 `unload.sh` unloads the path `load.sh` recorded and checks the build is gone. The
-plugin writes `57f6883e9865 <instance>` to `ST/clean-exit`, and `unload.sh`
+plugin writes `b6cc855d78ad <instance>` to `ST/clean-exit`, and `unload.sh`
 removes `ST/session` and `ST/loaded-path`. The unload reloads the configuration:
 the file's Alt+Up bind (QML) comes back, and step 3's binds go away.
 
@@ -455,7 +494,7 @@ What happens:
   at the login screen.
 - At the next login nothing loads the build, because `load.sh` is not in the
   autostart. Alt+Up is the QML overview.
-- `ST/session` still says `loaded 57f6883e9865 <old instance>`, and
+- `ST/session` still says `loaded b6cc855d78ad <old instance>`, and
   `ST/clean-exit` has no line for that instance.
 - The next time `load.sh` runs, its crash-loop guard reads the newest Hyprland
   crash report newer than `ST/session`:
@@ -468,7 +507,7 @@ What happens:
     crash of the same id strikes it.
 
   A new build (any source change gives a new id) gets a new chance. To clear a
-  strike by hand: `sed -i '/^57f6883e9865$/d' ~/.local/state/omaspaces/strikes`.
+  strike by hand: `sed -i '/^b6cc855d78ad$/d' ~/.local/state/omaspaces/strikes`.
 - A forced power-off or a hard reset while the build is loaded also counts as a
   crash: no `clean-exit` line and no report. A normal logout, reboot or shutdown
   writes `clean-exit`.
@@ -493,7 +532,7 @@ by the pid in the report's file name, as above.
 
 - The **crash report**, `~/.cache/hyprland/hyprlandCrashReport<pid>.txt`, has the
   signal, the backtrace and the tail of Hyprland's log. A frame naming
-  `omaspaces-native-57f6883e9865.so` points at the plugin.
+  `omaspaces-native-b6cc855d78ad.so` points at the plugin.
 - The **core dump** (`coredumpctl info`, or the `omarchy-diagnose-crash` skill)
   has the full backtrace with symbols.
 - `ST/timing.log` exists only if `debug_timing` was on. It holds key codes: look
@@ -537,7 +576,7 @@ change needs its own OK, and they go together into one dotfiles commit.
      end
    end, { dont_inhibit = true })
 
-   -- ALT + SHIFT + UP: the QML overview, for reorder, remove and drag (until native M3).
+   -- ALT + SHIFT + UP: the QML overview, for comparison and for remove (until native M3b).
    o.bind("ALT + SHIFT + UP", "Workspace overview (QML)", function()
      hl.dispatch(hl.dsp.global("bfcavaco-omaspaces:toggle"))
    end, { dont_inhibit = true })

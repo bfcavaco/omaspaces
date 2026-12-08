@@ -9,10 +9,16 @@ number here was measured on `57f6883e9865` unless a line names another. The
 numbers of the build before it, `fcead38d6c1d`, are in this file's history
 (commit 27ed524). Hyprland 0.57.2 on aarch64 (Asahi, GLES).
 
+**Current build: `b6cc855d78ad`**, the sources of 4829b62 (Round A, the native
+reorder M3a and the tile pictures M2 with their review fixes), accepted in the
+harness on 2026-12-08: section "Final acceptance" below. It is the build of the
+second live trial (`docs/live-trial.md`).
+
 Everything below was measured in the nested test harness: a headless sway host,
-a nested Hyprland, and outputs NESTED-1..3 at 2560x1440 @ 59.951 Hz. Nothing has
-run in the live session yet. The runbook for the first live trial is
-`docs/live-trial.md`. It runs only after the user's OK (design §15.2-15.4).
+a nested Hyprland, and outputs NESTED-1..3 at 2560x1440 @ 59.951 Hz. The first
+live trial ran `57f6883e9865` (its feedback is section "Round A"); the runbook for
+the next one is `docs/live-trial.md`. It runs only after the user's OK (design
+§15.2-15.4).
 
 In short:
 
@@ -726,6 +732,49 @@ stale-anim; T11 close-full) and pass here.
 Open: the cold open after a load or a config reload (frosts and fresh buffers
 in its first frame; 5 intervals over 25 ms in 3 rounds here); the live run on 3
 outputs; real Omasense; D11, D12, D16 and D17 await the user.
+
+## Final acceptance (build `b6cc855d78ad`, 2026-12-08)
+
+The sources of 4829b62 (Round A, M3a and M2 with the review fixes) built without
+a salt; one instance at a time (`acb-t<n>-<pid>`), no other nested Hyprland.
+The host was contended from 21:07 by an ollama `llama-server` running a model on
+the GPU (not ours, left alone); the evidence below separates its stretches from
+the quiet ones by its journal. Counts and the comparison are in
+`test/README.md` ("Runs on build b6cc855d78ad").
+
+- **Pass, with no regression found.** `smoke.sh` 12 checks; `accept.sh --full`:
+  T1 13/0/4, T2 4/0/4, T4 42/0/0, T5 19/0/1, T6 23/0/0, T7 36/0/0, T8 3/0/8,
+  T9 75/0/0 (fake, real, symgate), T11 36/0/0, T12 17/0/1; `review_regress.sh`
+  11/0. T3 12/1/2 and T10 (three attempts) failed checks that an interleaved A/B
+  against Round A's `ce8873bc3c48` explains:
+  - T3.mpv-first (39.7 ms in one open of ten against 33.4) sits at its limit:
+    mpv commits one of its own frames after its first frame callback, which the
+    plugin sends at the toggle (code unchanged since Round A). Round A's build
+    failed it in both A/B runs (34.6, 37.5 ms), this one passed both.
+  - T10's failures came from cases that overlapped the model's requests; the
+    one A/B run with none during it was this build's: 38/0/1, 5 late intervals
+    in 6043 (Round A's acceptance: 38/0/1, 1 in 6028).
+  - T8 (first `--full` run of these builds): quiet stretches 0.2-2.4 % late
+    intervals in the cycles with either build and 0 in the mosaics; the
+    contended ones 20-70 % with either.
+- **Against M1 (`57f6883e9865`) and Round A**: T1's latencies and T2's 0 late
+  intervals unchanged; T5's handover exact (max 0 plain, 1 with a switch, the
+  cover 1); T3's liveness as Round A (mpv 59-60 commits/s, 0-1 % drops, 60 fps
+  browser); T11 and T12 pass every check in `--full`.
+- **Known, not new.** The first open after a load or a config reload builds the
+  frosts and every picture in its first frame (M2 review fixes, open): under
+  the contended GPU, T8's first cycle had 3-5 intervals of 96-126 ms.
+- **Fractional scale by hand.** The live monitors are two 3840x2160 at scale
+  1.5 and one 2560x1440 at 1. With NESTED-1 and NESTED-3 at 3840x2160 scale 1.5
+  in a nested instance, open, arrows, Return, and open with Escape work, with no
+  log error or fault, and the pictures are sharp and in place; picture memory
+  184 MB (94 MB at scale 1). No test of the suite covers it (M4).
+- **For the user's next live trial** (`live-trial.md`, updated for this id and
+  the three monitors): the four points of the first trial, the cards' frost
+  (D11), the keys during a drag (D12), `no_screen_share` in the zoom (D16) and
+  no reorder during the open (D17) all await the user. Not tested: real
+  Omasense, real page flips on 3 outputs, fractional scale beyond the check
+  above.
 
 ## Open questions O1-O26 (design §14)
 
