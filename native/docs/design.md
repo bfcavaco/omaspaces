@@ -639,6 +639,10 @@ On this machine:
 - **D8.** Hidden clients run while the overview is up, which adds load until the close.
 - **D9.** A workspace is not repeated on another monitor's board (§8.1).
 - **D10.** The open starts at full speed from the key's time. `open_bezier = 0.3,0,0.15,1` restores the QML curve.
+- **D11 (M3a).** A reorder renumbers workspaces instead of moving windows (§9.6), so layouts, custom splits, fullscreen, focus and custom names stay with the content, and Socket2 carries only `changeworkspaceid` events. QML moves every window and re-tiles visibly.
+- **D12 (M3a).** Escape during a drag cancels the drag only: the tiles glide back and the overview stays open. Alt+Up during a drag closes without a reorder. Every other key during a drag is swallowed. In QML, Escape closes and the reorder still lands at the release, and Enter during a drag switches and also reorders.
+- **D13 (M3a).** Guests (workspaces of another block shown on this board) and the ids in Omarchy's merged records (`$XDG_STATE_HOME/omarchy/monitors/workspaces-merged`, read at each drag or Shift+arrow) can be neither moved nor passed. Their press does not lift and stays a click. QML moves them: Omarchy then sends the wrong content back to a returning monitor, and its reconcile pulls a renumbered guest back to its own monitor.
+- **D14 (M3a).** Delete (remove a workspace) is still QML's: M3b. Alt+Shift+Up keeps opening the QML overview until then.
 
 ## 9. Input and actions
 
@@ -659,7 +663,8 @@ Keys are taken with a handler on `g_pSeatManager->m_keyboardEventHandlers` (`Sea
 | Tab, ISO_Left_Tab | Next, previous |
 | Home, End | First or last tile; pressed again, on to the neighbouring monitor |
 | Return, KP_Enter, space | Commit the selection |
-| Shift+arrows; Delete | Reorder; remove (M3; until then, Alt+Shift+Up opens QML for these) |
+| Shift+arrows | Move the selected tile one place (Left, Right) or one row (Up, Down) within its block, and commit (M3a, §9.6) |
+| Delete | Remove (M3b; until then, Alt+Shift+Up opens QML for it) |
 | First arrow after the pointer hid the selection | Only shows the selection again |
 | Any other key | Swallowed without action |
 
@@ -680,9 +685,9 @@ Keys are taken with a handler on `g_pSeatManager->m_keyboardEventHandlers` (`Sea
   The grab is removed at CLOSING, CANCELLED and unload. Removing it refocuses.
 - **Constraints.** `unconstrainMouse()` at open, because a client's pointer lock or confinement would keep the cursor away from the tiles. `simulateMouseMovement()` at CLOSED, so hover and focus-follows-mouse are current.
 - **`input.mouse.move`** is cancelled while input is held: the pointer still moves, but clients get nothing. After ≥ 2 px of motion, the tile under the pointer becomes the selection (a zoomed tile wins), and empty space hides the selection.
-- **`input.mouse.button`.** A press and release on the same tile, within space(8) = 9 px of motion, commits to that tile. On empty space, or over the bar, dock or notifications (the boxes of layers 2 and 3), nothing happens and the overview stays open. A longer move starts a drag (M3). A release is cancelled only if its press was, including after a close.
+- **`input.mouse.button`.** A press and release on the same tile, within space(8) = 9 px of motion, commits to that tile. On empty space, or over the bar, dock or notifications (the boxes of layers 2 and 3), nothing happens and the overview stays open. A longer move picks the tile up (M3a, §9.6); one that reorder refuses stays a click. A release is cancelled only if its press was, including after a close.
 - **`input.mouse.axis`** is cancelled.
-- **Cursor.** `setOverride("default")` at open, `unsetOverride` at CLOSED. M3 adds `grab` and `grabbing`.
+- **Cursor.** `setOverride("default")` at open, `unsetOverride` at CLOSED. In OPEN, `grab` (the open hand) over a tile and `grabbing` while one is dragged, as QML's Open/ClosedHandCursor (M3a).
 - Touch, tablet and gestures pass through (M4 decides).
 
 ### 9.3 Commit and switch
@@ -723,14 +728,38 @@ During the cover, the full-screen tile is the live B at identity and input is al
 - **QML.** Native declines while the QML overlay is mapped (Alt+Up then reaches QML and closes it). Native cancels itself if the QML overlay opens while native is open (`layer.opened`). The two never stack.
 - **hyprctl.** `hyprctl omaspaces toggle|open|close|state|dump` (O8). `omarchy-shell bfcavaco.omaspaces …` keeps driving QML.
 
-### 9.6 Reorder and remove (M3)
+### 9.6 Reorder (M3a) and remove (M3b)
 
 The QML behaviour to match:
 
 - Shift+arrows and drag: the picked-up tile follows the pointer at ×0.92, and the other tiles step aside in 200 ms.
-- Delete: the deleted workspace's windows join the previous workspace, and the later workspaces move back one place.
+- Delete: the deleted workspace's windows join the previous workspace, and the later workspaces move back one place (M3b, still QML's).
 
-The native version renumbers workspaces (`changeWorkspaceID`, or `CHLWorkspace::changeID` through a free temporary id), so windows keep their layout, focus history and fullscreen state. If O17 shows that this upsets the bar or Socket2 consumers, it falls back to QML's way: a silent `moveToWorkspace` per window.
+**Gesture (M3a, `src/reorder.cpp`, QML's orderFrom/orderTo, slotFor, beginDrag, dragOver, endDrag, settle and shift).**
+
+- A left press on a tile that moves more than space(8) = 9 px (Manhattan, `input.cpp` clickSlop) while OPEN picks the tile up. It becomes the selection, scales from its own zoom to 0.92 (130 ms OutBack 1.4) and is drawn above everything at its grid place plus the pointer's travel since the press (the pointer minus the grab offset).
+- The target is the place whose grid box is under the pointer (QML's tileAt: the grid, not the boxes drawn now). The tiles between the two places, placeholders included, glide one place over (200 ms, Bezier 0.23,1,0.32,1, QML's Style.easeOut; 0 ms with animations off). Over a gap, a refused place, another monitor or off the board the last target stays (QML's dragOver).
+- Hover selection is suspended while a tile is dragged or settling (QML's pointerWatch).
+- The release drops the tile: it glides from where it is drawn into its place and back to its zoom, and the move commits if the place changed.
+- Shift+arrows (QML's key set: Shift with Left, Right, Up, Down, keypad included, after Alt+Up and Alt+Left/Right) move the selected tile one place or one row with the same glide, and commit. Not while a move is under way, and not beyond the block.
+- Keys during a drag: Escape cancels the drag (the tiles glide back, the overview stays OPEN); Alt+Up closes without a commit; every other key is swallowed (D12).
+- Not movable and never targets: guests, and the ids in Omarchy's merged records (D13). A move that would shift a merged id is not a target either. A refused press does not lift and stays a click candidate: released on the same tile, it switches there.
+- Every close (`beginClose`), cancel (`cancelNow`: lock, broken, seat grab replaced), monitor added or removed, config reload and unload ends a move at once without a commit; a queued commit is dropped. So does any change of the dragged monitor's board (a workspace created, destroyed or renumbered by someone else, Omarchy's reconcile included), checked in every frame. The press's release stays taken, so no client sees it.
+- planFrame applies all of it in one post-pass (`reorder::applyToPlan`): the offsets, the moving tile's box and scale, and the moving tile drawn last.
+
+**Commit.** The native version renumbers workspaces with `Config::Actions::changeWorkspaceID` (declared and exported in 0.57.2), so windows keep their layout, custom splits, focus history and fullscreen state (D11). It runs from a tracked `doLater` queued by the release or the Shift+arrow, never inside a render stage or our nested renderer calls:
+
+1. The board must still be the one the move started on, the overview OPEN and the session unlocked; otherwise the tiles glide back.
+2. The mapping is QML's applyOrder over the places from..to: place k's id goes to the id of place slotFor(k). The renames cover the workspaces that exist: chains that end at a free id run from their free end; each cycle goes through one temporary id, the highest free id of the block that no step uses, else one above every id. A 3-cycle is 4 renames, a swap 3.
+3. `$XDG_CONFIG_HOME/omarchy/workspace-backgrounds.json` is re-keyed first, as QML's remapBackgrounds: each moved entry goes to its new id with `desktop` = ((id−1) mod 10)+1, every other byte (unknown fields, other entries, layout) kept. It is a read-modify-write into a temporary file in the same folder, renamed over the original (atomic for readers; no fsync, which cost 8.8 ms on the compositor's thread; a rename over an existing file is crash-safe on ext4 and btrfs). With `HARNESS_DIR` set, a path outside it is refused, so a test never writes the user's file.
+4. Each rename is checked first (the workspace still on the monitor with the expected id, the new id free). A failure rolls the done renames back in reverse, restores the JSON and leaves the tiles gliding home, with one notification. `debug_reorder_fail_step` makes the Nth rename fail, for tests.
+5. The plugin's own id-keyed state follows: the selection and the previous selection (ids and indices), the big tile per monitor, the wallpaper assets (the path map, the full-size textures, and a source read that may have seen the old file is re-requested).
+6. The glides are re-keyed from each tile's old index k to its new index slotFor(k), shifted by the difference of the two grid places, so nothing moves on screen at the renames; placeholders are keyed by their new id the same way (FLIP).
+7. If the monitor's active workspace got a new id, its tile shows the wallpaper texture instead of the live layer from that frame on, and any close is held until wsAnimMs + 150 ms after the commit (M1's cover, §9.4). The installed Quickshell (0.3.2) follows `changeworkspaceid` by itself, so the bar and bfcavaco.background see the new id at once, and bfcavaco.background starts its slide then.
+
+The commit takes 0.25-0.4 ms on the compositor's thread in the harness (JSON 0.2-0.3 ms, 3-4 renames 30-60 µs). Hyprland coalesces the renames' REFRESH_ALL into one doLater. QML (§9.6 before M3a) moved every window instead; that fallback is no longer needed (O17).
+
+**Known effects.** Omarchy's merged records are keyed by id, hence D13. Omarchy's workspace-modes react to `window.move_to_workspace`, which a renumber never fires: with per-id modes or per-id layouts the content keeps the old id's floating or tiled state while the id's rules follow the id (no modes or layouts are saved today). Each temporary id shows up in Socket2 as two `changeworkspaceid` events.
 
 Per-workspace wallpapers follow by rewriting `$XDG_CONFIG_HOME/omarchy/workspace-backgrounds.json`. That is the only user file the plugin writes, and only on these explicit actions.
 
@@ -868,7 +897,7 @@ Any failure, crash or nested log error fails it. It never touches the live insta
 | **M1** live zoom, live mosaic, keyboard and pointer | §4–§10 for open, navigate and switch. Includes: the scripts (§5); the state machine with time anchoring and prediction; the draw list with culling and nested scopes; QML's layout and look (grey approximated); the key handler and repeat; the pointer grab, hover and click; switch without slide, plus the cover; wake, pump and re-assert; Socket2, Lua and hyprctl; safety items 1–15; the test tools | T1–T9 pass in the harness; the results go to the user | 6–8 days |
 | **M1-live** (needs §15.2–15.4) | The second-VT run; the live trial; then the bind and autostart change, committed in the dotfiles | T1 and T8 pass on real vblank. A day of normal use with no crash and no stuck input. The user's OK to keep it | 0.5–1 day |
 | **M2** exact look and efficiency | Tile framebuffers: exact clipping and rounding, the grey shader, small tiles at 2× (O26). Commit-driven damage with keep-alive (§7.6). bfcavaco.background's instant-switch hint (§15.7), so no cover. `prewarm_on_alt` and `keep_video_awake` measured | D3 and D4 gone. An idle mosaic with mpv and a Chromium video on hidden workspaces holds ≥ 57 fps per tile while drawing only on change. A close with a switch ends ≤ 3 frames after the grow. T1–T9 still pass | 3–5 days |
-| **M3** reorder, remove, drag | Shift+arrows, drag with step-aside, Delete; renumbering (or window moves, O17); wallpaper remap; then the Alt+Shift+Up bind goes (§15.5) | Parity tests against QML for order, removal and wallpapers. T1–T9 still pass | 3–5 days |
+| **M3** reorder, remove, drag | M3a: Shift+arrows, drag with step-aside, renumbering (O17 answered), wallpaper remap (§9.6). M3b: Delete; then the Alt+Shift+Up bind goes (§15.5) | Parity tests against QML for order, removal and wallpapers (M3a: T11). T1–T9 still pass | 3–5 days |
 | **M4** polish | RTL, special workspaces, fractional scale, transforms, mixed monitor sizes, reduced motion, options before load (O18), a usable bar, dock and notifications while open, touch, tablet and gestures, README | The parity checklist against QML 1.7.5 passes | 2–4 days |
 
 Total ≈ 16–25 dev-days, plus 0.5–2 days per Hyprland minor release for API ports.
@@ -934,7 +963,7 @@ Open questions for M0, each with its fallback. Must-pass questions are marked.
 | O14 (must, M1) | 20 successive builds loaded and unloaded, and the same id reloaded, with no leaks | None |
 | O15 | Does `changeWorkspace("<id>")` for a new workspace land on the intended monitor? | `moveToMonitor` after creating it |
 | O16 | Does the border element draw outside its box? | Grow the box by 3 px |
-| O17 | What does `changeWorkspaceID` do to the bar and Socket2 consumers (M3)? | Move windows, as QML does |
+| O17 | What does `changeWorkspaceID` do to the bar and Socket2 consumers (M3)? Answered: Quickshell 0.3.2 follows `changeworkspaceid` itself (every shell consumer sees the new id at once); Socket2 gets only `changeworkspaceid` events; no window, focus or workspace events (T11) | Move windows, as QML does (not needed) |
 | O18 | Do `plugin:omaspaces` options work when set before the load? | Set them after the load |
 | O19 (must) | Do nested calls queue 0 pre-blurs, and is the desktop pre-blur intact after a close? | None: it must pass |
 | O20 (must) | Do only unbound presses reach us, with every bind shape still running and releases balanced? | Cancel on the bus before the binds, matching with `findConflictingBind` |

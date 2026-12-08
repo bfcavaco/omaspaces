@@ -121,6 +121,7 @@ OMASPACES_NS {
             add(ev.config.reloaded.listen([] {
                 if (g)
                     guarded("config reloaded", [] {
+                        reorder::abort("config reloaded");
                         compat::reregisterEvent();
                         refreshSettings();
                         g->assets.request("config reloaded");
@@ -131,6 +132,7 @@ OMASPACES_NS {
                     guarded("exit", [] { writeCleanExit(); });
             }));
             input::init();
+            reorder::init();
 
             for (const auto& m : State::monitorState()->monitors())
                 render::attachMonitor(m);
@@ -147,6 +149,8 @@ OMASPACES_NS {
                 g->input.leaveLater.reset();
                 g->live.reassertLater.reset();
                 g->live.reassertPending = false;
+                g->reorder.commitLater.reset();
+                g->reorder.abortLater.reset();
             } catch (...) {}
         }
 
@@ -159,6 +163,7 @@ OMASPACES_NS {
             // input was released: a stale seat grab and woken windows outliving the plugin.
             g->unloading = true;
             tlog("unload", "state={} announced={} closed_pending={}", stateName(g->state), g->announced ? 1 : 0, g->closedPending ? 1 : 0);
+            reorder::exit(); //    a move under way ends without a commit
             input::exit(); // 1. key handler, pointer grab, key repeat timer
             try {          // 2. listeners: no more calls into this .so
                 g->listeners.clear();

@@ -82,7 +82,7 @@ acc_init() {  # TEST-ID args...
   SO=$(readlink -f -- "$SO" 2> /dev/null || true)
   [[ -f $SO && $(basename "$SO") =~ ^omaspaces-native-[0-9a-f]{12}\.so$ ]] || { echo "$ACC_T: not an Omaspaces native build: $SO" >&2; exit 2; }
   local prefix=${ACC_PREFIX:-tests}
-  [[ $prefix =~ ^[a-z][a-z0-9-]{0,15}$ ]] || { echo "$ACC_T: bad ACC_PREFIX '$prefix'" >&2; exit 2; }
+  [[ $prefix =~ ^[A-Za-z][A-Za-z0-9-]{0,15}$ ]] || { echo "$ACC_T: bad ACC_PREFIX '$prefix'" >&2; exit 2; }
   INST="$prefix-$(tr 'A-Z' 'a-z' <<< "$ACC_T")-$$"
   export HARNESS_INSTANCE=$INST
   unset HARNESS_EXTRA HARNESS_DIR HARNESS_SCENE_EXTRA

@@ -9,9 +9,10 @@ screenshots go to `~/.cache/`, never into the repository.
 | Path | What |
 |---|---|
 | `smoke.sh PLUGIN.so` | the per-build smoke test (design §11.4); `load.sh` runs it before the first live load of a new build id |
-| `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2): T1 ... T9, one after another |
+| `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2): T1 ... T9, then T11 (M3a), one after another |
 | `t1_latency.sh` ... `t8_perf.sh` | the acceptance tests T1 ... T8, each `PLUGIN.so [--quick\|--full]` |
 | `t9_load.sh [--fake] [--real] [--symgate]` | T9: build, load and recovery of the current tree (`load.sh`, `unload.sh`, `symgate.sh`) |
+| `t11_reorder.sh PLUGIN.so [--quick\|--full]` | T11: reorder (M3a, design §9.6): drag and Shift+arrows, the renumbering, its aborts |
 | `review_regress.sh PLUGIN.so` | the hardening review's findings that the harness can show (LT-01, LT-03, RR-01, RR-02, RR-03, RR-04, IN-01, IN-02, IN-06) and gap c of M1; one live-light instance, about 40 s |
 | `lib/acc.sh` | the code T1 ... T8 share (instance, scene, load, checks, report) |
 | `harness/` | the nested Hyprland harness and its scenes |
@@ -22,13 +23,13 @@ screenshots go to `~/.cache/`, never into the repository.
 
 ```sh
 so=$(native/build.sh)                              # prints the build's path
-native/test/accept.sh "$so" --quick                # all of T1 ... T9, the short counts
+native/test/accept.sh "$so" --quick                # all of T1 ... T9 and T11, the short counts
 native/test/accept.sh "$so" --full                 # the counts of §11.2
 native/test/accept.sh "$so" --only T4,T7           # some of them
 native/test/t5_handover.sh "$so" --quick           # one test on its own
 ```
 
-Each of T1 ... T8 starts its own fresh 3-output instance,
+Each of T1 ... T8 and T11 starts its own fresh 3-output instance,
 `<prefix>-t<n>-<pid>` (prefix `ACC_PREFIX`, default `tests`), loads the build
 with `debug_timing = 1`, runs, analyses, and stops the instance (also when it is
 interrupted: an EXIT trap stops it, and a test fails if a process of its
@@ -101,6 +102,7 @@ are stopped); remove old ones by hand.
 | T7 `t7_robust.sh` | §10 | live-light + a conflog | in CLOSED, OPENING, OPEN and CLOSING: an overlay layer, a window close, a workspace destroyed, a reload, a lock, an unload, an output removed; then clean state after each; wrong option types; seeded key and pointer fuzz; Hyprland exiting while open | fuzz 250+50 / 1000+200 steps |
 | T8 `t8_perf.sh` | R6 | live + foot windows: 3 per workspace on 11-17, 21-27, 31-37 | backdrop_blur 1 and 2: the plugin's draw CPU (judged), intervals, mosaic pacing, summed render time, GPU (RELATIVE) | 5 cycles + 4 s / 20 cycles + 10 s |
 | T9 `t9_load.sh` | §11.2 T9 | fake worlds; instance `scripts` | every branch of `load.sh` and `unload.sh` (the crash-loop guard's verdicts: our build, another plugin, Hyprland only, once and twice), real loads and unloads in a nested instance, 20 successive ids, each build's own unload counts (nothing left registered), `symgate.sh` | fake + symgate / all |
+| T11 `t11_reorder.sh` | §9.6 (M3a) | m1 + foot windows on 13 (a custom split) and 14, a guest 27 on NESTED-1, a Lua event counter, s2log | a click and a sub-threshold move still switch; a drag (preview at the pointer, the others one place over), its commit (the windows, their sizes, the focus kept; exactly the expected `changeworkspaceid` events and no other; the instance's `workspace-backgrounds.json` re-keyed), frame intervals on 3 outputs and a framecap over the drop (no one-frame flip); Escape and other keys mid-drag; Shift+arrows; guests and merged ids refused; a failed rename rolled back; Alt+Up, an output removed and an unload mid-drag | the same checks |
 
 Each script's header lists its checks and evidence files in detail.
 

@@ -63,6 +63,13 @@ OMASPACES_NS {
         void wantFull(const PHLMONITOR& mon, WsNum id);
         // monitor.preRemoved / removed: its full-size texture and pending decode go.
         void dropMonitor(MONITORID id);
+
+        // A reorder renumbered workspaces (pairs old id -> new id, §9.6): each workspace keeps its
+        // wallpaper under its new id, as workspace-backgrounds.json now says. A source read that
+        // was requested before (it may have read the file before the rewrite) is applied with the
+        // ids kept as they are now, and a new read follows. An empty mapping only does the latter
+        // (a rollback rewrote the file back).
+        void remapWorkspaces(const std::vector<std::pair<WsNum, WsNum>>& mapping);
         const SP<Render::ITexture>& shadow() const {
             return m_shadow;
         }
@@ -149,6 +156,7 @@ OMASPACES_NS {
         std::vector<int64_t>           m_mtimes;
         std::unordered_map<WsNum, int> m_wsPath;
         int                            m_defaultPath = -1;
+        uint64_t                       m_pinnedSeq   = 0; // results up to this request keep the current ids (remapWorkspaces)
         std::vector<STex>              m_textures;
         uint64_t                       m_uploads = 0;
 

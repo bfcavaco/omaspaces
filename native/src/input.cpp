@@ -39,12 +39,14 @@ OMASPACES_NS {
             CLOSE,
             COMMIT,
             MOVE,
+            SHIFT, // reorder: the selected tile one place (dx) or one row (dy), M3a
         };
 
         struct SKeyAction {
-            EKey  what    = EKey::NONE;
-            EMove move    = EMove::RIGHT;
-            bool  repeats = false; // arrows and Tab repeat while held
+            EKey   what    = EKey::NONE;
+            EMove  move    = EMove::RIGHT;
+            bool   repeats = false; // arrows and Tab repeat while held
+            int8_t dx = 0, dy = 0;  // SHIFT
         };
 
         const char* moveName(EMove m) {
@@ -67,13 +69,14 @@ OMASPACES_NS {
                 case EKey::CLOSE: return "close";
                 case EKey::COMMIT: return "commit";
                 case EKey::MOVE: return moveName(a.move);
+                case EKey::SHIFT: return a.dy < 0 ? "shift_up" : a.dy > 0 ? "shift_down" : a.dx < 0 ? "shift_left" : "shift_right";
             }
             return "?";
         }
 
         // §9.1, in the order of Service.qml's Keys.onPressed: Escape; Alt+Up; Alt+Left/Right;
-        // Shift+arrows (reorder: M3, nothing yet); arrows; Delete (remove: M3, nothing yet); Home;
-        // End; Tab; Backtab; Return, Enter, Space. Every other key is swallowed without action.
+        // Shift+arrows (reorder, M3a); arrows; Delete (remove: M3b, nothing yet); Home; End; Tab;
+        // Backtab; Return, Enter, Space. Every other key is swallowed without action.
         SKeyAction actionFor(xkb_keysym_t sym, Input::ModifierMask mods) {
             const bool alt   = static_cast<bool>(mods & Input::HL_MODIFIER_ALT);
             const bool shift = static_cast<bool>(mods & Input::HL_MODIFIER_SHIFT);
@@ -84,12 +87,12 @@ OMASPACES_NS {
                     if (alt)
                         return {.what = EKey::CLOSE}; // QML; normally the Alt+Up bind runs first
                     if (shift)
-                        return {};
+                        return {.what = EKey::SHIFT, .dy = -1};
                     return {.what = EKey::MOVE, .move = EMove::UP, .repeats = true};
                 case XKB_KEY_Down:
                 case XKB_KEY_KP_Down:
                     if (shift)
-                        return {};
+                        return {.what = EKey::SHIFT, .dy = 1};
                     return {.what = EKey::MOVE, .move = EMove::DOWN, .repeats = true};
                 case XKB_KEY_Left:
                 case XKB_KEY_KP_Left:
@@ -99,7 +102,7 @@ OMASPACES_NS {
                     if (alt)
                         return {.what = EKey::MOVE, .move = right ? EMove::MON_RIGHT : EMove::MON_LEFT, .repeats = true};
                     if (shift)
-                        return {};
+                        return {.what = EKey::SHIFT, .dx = static_cast<int8_t>(right ? 1 : -1)};
                     return {.what = EKey::MOVE, .move = right ? EMove::RIGHT : EMove::LEFT, .repeats = true};
                 }
                 case XKB_KEY_Home:
@@ -167,7 +170,7 @@ OMASPACES_NS {
         void onRepeat(const SP<CEventLoopTimer>& self) {
             auto&      in = g->input;
             const auto kb = in.repeatKb.lock();
-            if (!in.repeatCode || !kb || !in.held || !openish() || locked()) {
+            if (!in.repeatCode || !kb || !in.held || !openish() || locked() || reorder::dragging()) {
                 stopRepeat();
                 return;
             }
@@ -228,6 +231,18 @@ OMASPACES_NS {
             tlog("keyact", "code={} sym={} via={} mods={} action={} kb={}", e.keycode, name, s.viaXkb ? "xkb" : "evdev", static_cast<uint32_t>(mods), actionName(a),
                  kb ? kb->m_hlName : std::string{"-"});
             stopRepeat(); // a new press ends the previous key's repeat, as in clients
+            if (reorder::dragging()) {
+                // §9.6: while a tile is dragged, Escape cancels the drag (the overview stays open),
+                // Alt+Up closes without a commit (normally its bind already did), the rest is swallowed.
+                if (s.sym == XKB_KEY_Escape) {
+                    ++in.keysActed;
+                    reorder::cancel("escape");
+                } else if (a.what == EKey::CLOSE) {
+                    ++in.keysActed;
+                    closeOverview(name);
+                }
+                return;
+            }
             switch (a.what) {
                 case EKey::NONE: return;
                 case EKey::CLOSE:
@@ -243,6 +258,10 @@ OMASPACES_NS {
                     actions::move(a.move, keyAnchor(Time::steadyNow()));
                     if (a.repeats && openish())
                         startRepeat(e.keycode, kb);
+                    return;
+                case EKey::SHIFT:
+                    ++in.keysActed;
+                    reorder::shift(a.dx, a.dy);
                     return;
             }
         }
@@ -310,17 +329,27 @@ OMASPACES_NS {
             info.cancelled = true;
             ++in.moves;
             const Vector2D p = pointerPos();
-            if (in.press && !in.press->dragged && std::abs(p.x - in.press->pos.x) + std::abs(p.y - in.press->pos.y) > clickSlop())
-                in.press->dragged = true;
+            if (in.press && !in.press->dragged && !in.press->refused && std::abs(p.x - in.press->pos.x) + std::abs(p.y - in.press->pos.y) > clickSlop()) {
+                // Past the click threshold the tile is picked up (M3a). A tile reorder refuses
+                // (a guest, a merged id) does not lift and the press stays a click (§9.6).
+                if (reorder::pressDragged(*in.press))
+                    in.press->dragged = true;
+                else
+                    in.press->refused = true;
+            }
+            if (reorder::pointerMoved(p)) // a move under way: no hover (QML pointerWatch)
+                return;
             if (g->state != EState::OPEN)
                 return;
+            const auto tile = tileAt(p);
+            reorder::hoverCursor(tile.has_value());
             if (std::abs(p.x - in.anchor.x) <= 2 && std::abs(p.y - in.anchor.y) <= 2)
                 return;
             in.anchor = p;
             ++in.hovers;
             const auto t = Time::steadyNow();
-            if (const auto s = tileAt(p))
-                select(*s, t);
+            if (tile)
+                select(*tile, t);
             else if (g->sel.shown) {
                 SSelection hidden = g->sel;
                 hidden.shown      = false;
@@ -350,6 +379,10 @@ OMASPACES_NS {
                     return;
                 }
                 const Vector2D p       = pointerPos();
+                if (press->dragged && reorder::release(p)) { // the drop (M3a): never a click
+                    tlog("button", "button={} state=released at={:.0f},{:.0f} dragged=1 action=drop", e.button, p.x, p.y);
+                    return;
+                }
                 const auto     tile    = tileAt(p);
                 const bool     overTop = press->overTop || input::overTopLayers(p);
                 const bool     same    = tile && press->tile && tile->monitor == press->tile->monitor && tile->workspace == press->tile->workspace;

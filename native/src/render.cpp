@@ -357,6 +357,7 @@ OMASPACES_NS {
                            g->sel.shown ? 1 : 0, shape.empty() ? std::string{"-"} : shape);
             out += live::describe();
             out += input::describe();
+            out += reorder::describe();
             out += g->assets.describe();
             out += hooks::describe();
             for (const auto& m : State::monitorState()->monitors()) {

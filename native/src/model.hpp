@@ -20,8 +20,9 @@ OMASPACES_NS {
     };
 
     struct SBoard {
-        int                               n      = 0;
-        int                               active = -1; // index of the monitor's active workspace, -1 if it is not a tile
+        int                               n        = 0;
+        int                               active   = -1; // index of the monitor's active workspace, -1 if it is not a tile
+        int                               blockEnd = 0;  // the first guest's index (n without guests): [0, blockEnd) is the block
         std::array<SBoardTile, kMaxTiles> tiles;
     };
 

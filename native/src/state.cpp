@@ -94,6 +94,13 @@ OMASPACES_NS {
             g->watchdog->updateTimeout(std::chrono::milliseconds(100));
         }
 
+        // M3a: a close ends any reorder at once without a commit, and waits for the cover the last
+        // commit asked for (bfcavaco.background's slide after an id change, reorder.hpp).
+        void closeReorder() {
+            if (const auto cover = reorder::onClose(); cover && (!g->coverUntil || *cover > *g->coverUntil))
+                g->coverUntil = cover;
+        }
+
         void retargetGreys(Time::steady_tp t, float ms, bool toZero) {
             for (const auto& m : State::monitorState()->monitors()) {
                 if (!m)
@@ -301,6 +308,7 @@ OMASPACES_NS {
     }
 
     void beginClose(Time::steady_tp t0) {
+        closeReorder();
         const float e0 = g->zoom.value(t0);
         g->zoom.retarget(1, t0, std::max(frameMs(), closeMs() * (1 - e0)), ECurve::BEZIER, &g->closeCurve);
         g->others.retarget(0, t0, dur(kOthersOutMs), ECurve::OUT_CUBIC);
@@ -348,8 +356,8 @@ OMASPACES_NS {
         for (const auto& [mon, ws] : after)
             if (const auto it = before.find(mon); it == before.end() || it->second != ws)
                 g->switched.insert(mon);
-        if (!g->switched.empty())
-            g->coverUntil = now + std::chrono::milliseconds(anim + 30);
+        if (!g->switched.empty()) // never shorter than a reorder's cover (beginClose)
+            g->coverUntil = std::max(g->coverUntil.value_or(now), now + std::chrono::milliseconds(anim + 30));
         for (const MONITORID m : g->switched) // the growing tile and the cover show these (§9.4)
             if (const auto it = after.find(m); it != after.end())
                 g->assets.wantFull(monitorById(m), it->second);
@@ -398,6 +406,7 @@ OMASPACES_NS {
     void onMonitorAdded(const PHLMONITOR& mon) {
         if (!g || !mon || g->state == EState::CLOSED)
             return;
+        reorder::abort("monitor added"); // the boards may change: no move survives it
         if (mon->m_activeWorkspace)
             if (const auto id = mon->m_activeWorkspace->numberedID(); id && *id > 0)
                 g->big[mon->m_id] = *id;
@@ -411,6 +420,7 @@ OMASPACES_NS {
     void onMonitorRemoved(const PHLMONITOR& mon) {
         if (!g || !mon)
             return;
+        reorder::abort("monitor removed");
         g->frames.erase(mon->m_id);
         g->big.erase(mon->m_id);
         g->switched.erase(mon->m_id);
@@ -479,6 +489,7 @@ OMASPACES_NS {
     void cancelNow(bool inlineCtx, const char* why) {
         if (!g)
             return;
+        reorder::abort("cancel"); // never a commit (a queued one is dropped)
         if (g->state == EState::CLOSED) {
             // IN-03: input taken at CLOSED is a half-done open (a throw between take() and the
             // rest of the open) or a closing guard left over: give it back, or every unbound
