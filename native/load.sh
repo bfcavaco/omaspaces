@@ -12,12 +12,17 @@
 #      written around the load (step 7). The plugin appends "<id> <instance>" to
 #      $ST/clean-exit when it is unloaded and when Hyprland exits. If session names another
 #      (previous) instance and clean-exit has no such line, that session ended uncleanly with
-#      our build in it. Then the newest Hyprland crash report newer than session decides:
-#        - its Backtrace: section (only that section: the "Log tail:" after it may mention
-#          our file) does not name omaspaces-native-  -> someone else crashed (titlebars.so
-#          in report 1364, for example): no strike;
-#        - a frame names us, the report has no backtrace, or there is no report at all (a
-#          hang, a forced power-off)  -> the id goes into $ST/strikes.
+#      our build in it. Then the newest Hyprland crash report newer than session decides, by
+#      its Backtrace: section only (the "Log tail:" after it may mention our file):
+#        - a frame names omaspaces-native-, the report has no backtrace, or there is no
+#          report at all (a hang, a forced power-off)  -> the id goes into $ST/strikes;
+#        - a frame names another plugin (an unversioned .so outside /usr and /lib that is
+#          not ours: titlebars.so in report 1364, for example)  -> someone else crashed: no
+#          strike;
+#        - only Hyprland and system frames  -> the crash may still be ours (a render element
+#          or texture we released early, drawn later by Hyprland, unwinds through Hyprland
+#          only): "<id> <instance>" goes into $ST/hl-crashes, and the second such crash of
+#          the same id strikes it (IN-04).
 #      A struck id is never loaded again; a new id gets a new chance. Clear a strike with:
 #        sed -i '/^<id>$/d' ~/.local/state/omaspaces/strikes
 #      This runs before the kill switch (unlike the order in design 5.3), so the verdict is
@@ -156,7 +161,7 @@ if ! flock -n 9; then
   note low "load.sh já está a correr; esta execução não faz nada."
   exit 0
 fi
-for f in session clean-exit strikes smoke-ok loaded-path; do
+for f in session clean-exit strikes smoke-ok loaded-path hl-crashes unload-counts; do
   if [[ -e $ST/$f || -L $ST/$f ]] && ! [[ -f $ST/$f && ! -L $ST/$f && -r $ST/$f && -w $ST/$f ]]; then
     note critical "Não carregado: $ST/$f não é um ficheiro normal com leitura e escrita; corrige-o à mão."
     exit 1
@@ -186,22 +191,32 @@ if [[ -s $ST/session ]]; then
         if [[ -f $r && $r -nt $ST/session ]] && [[ -z $newest || $r -nt $newest ]]; then newest=$r; fi
       done
       # Only the Backtrace: section counts: its frames are indented, and the next section
-      # ("Log tail:", the compositor's last log lines) may well mention our file name.
-      # Status 0 a frame names us, 1 a backtrace without us, 2 no backtrace section.
+      # ("Log tail:", the compositor's last log lines) may well mention our file name. A frame
+      # is "<tab>#N | MODULE(symbol+off) [addr]"; another plugin's MODULE is an unversioned .so
+      # outside /usr and /lib (a GPU driver there, such as libgallium-*.so, counts as system).
+      # Status 0 a frame names us, 3 a frame names another plugin, 1 Hyprland and system
+      # frames only, 2 no backtrace section.
       verdict=0
       if [[ -n $newest ]]; then
         awk '/^Backtrace:/ { s = 1; b = 1; next }
              b && /^[^ \t]/ { b = 0 }
              b && /omaspaces-native-/ { f = 1; exit }
-             END { exit f ? 0 : (s ? 1 : 2) }' "$newest" || verdict=$?
+             b && /^[ \t]+#[0-9]+ \| / { m = $0; sub(/^[ \t]+#[0-9]+ \| /, "", m); sub(/[( ].*$/, "", m); if (m ~ /\.so$/ && m !~ /^\/(usr|lib)/) o = 1 }
+             END { exit f ? 0 : (o ? 3 : (s ? 1 : 2)) }' "$newest" || verdict=$?
       fi
-      if (( verdict == 1 )); then
-        echo "guard: the previous session ($s_his) crashed; the backtrace of $newest does not name us: no strike"
-        note low "A sessão anterior terminou com um crash que não envolve o Omaspaces nativo ($(basename "$newest")); o build $s_id não foi bloqueado."
+      if (( verdict == 3 )); then
+        echo "guard: the previous session ($s_his) crashed; the backtrace of $newest names another plugin, not us: no strike"
+        note low "A sessão anterior terminou com um crash noutro plugin ($(basename "$newest")); o build $s_id não foi bloqueado."
+      elif (( verdict == 1 )) && ! grep -q "^$s_id " "$ST/hl-crashes" 2> /dev/null; then
+        echo "$s_id $s_his" >> "$ST/hl-crashes"
+        echo "guard: the previous session ($s_his) crashed; the backtrace of $newest has Hyprland frames only: first for $s_id, no strike"
+        note normal "A sessão anterior terminou com um crash ($(basename "$newest")) cujo backtrace não mostra o Omaspaces nativo; se voltar a acontecer com o build $s_id, esse build fica bloqueado."
       else
         if [[ -z $newest ]]; then why="sem relatório de crash"
         elif (( verdict == 0 )); then why="o relatório $(basename "$newest") aponta para ele"
+        elif (( verdict == 1 )); then why="segundo crash só com o Hyprland no backtrace ($(basename "$newest"))"
         else why="o relatório $(basename "$newest") não tem backtrace"; fi
+        if (( verdict == 1 )); then echo "$s_id $s_his" >> "$ST/hl-crashes"; fi
         strike "$s_id" "the previous session $s_his ended without clean-exit: $why"
         note critical "A sessão anterior terminou sem fecho limpo com o build $s_id ($why); esse build não volta a ser carregado."
       fi
@@ -209,10 +224,13 @@ if [[ -s $ST/session ]]; then
     rm -f "$ST/session"
   fi
 fi
-# clean-exit gets a line per unload; keep it short.
-if [[ -f $ST/clean-exit && $(wc -l < "$ST/clean-exit") -gt 1000 ]]; then
-  tail -n 200 "$ST/clean-exit" > "$ST/.clean-exit.tmp"; mv -f "$ST/.clean-exit.tmp" "$ST/clean-exit"
-fi
+# clean-exit and unload-counts get a line per unload, hl-crashes one per Hyprland-only crash;
+# keep them short.
+for f in clean-exit hl-crashes unload-counts; do
+  if [[ -f $ST/$f && $(wc -l < "$ST/$f") -gt 1000 ]]; then
+    tail -n 200 "$ST/$f" > "$ST/.$f.tmp"; mv -f "$ST/.$f.tmp" "$ST/$f"
+  fi
+done
 
 # 2. Kill switch.
 kill_switch

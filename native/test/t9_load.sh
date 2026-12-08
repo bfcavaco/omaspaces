@@ -11,11 +11,13 @@
 #            smoke.sh that log every call. No compositor is involved, and hyprctl and
 #            notify-send on PATH are tripwires. Every branch of load.sh: the crash-loop guard
 #            (clean exit, no report, a report naming us, one naming only titlebars, ours only in
-#            the log tail, no backtrace, an older report, two reports, a rerun, a bad session
-#            file), the kill switch, each staleness gate, the build, the struck id, the smoke
+#            the log tail, no backtrace, Hyprland and system frames only: once, for another id
+#            and twice, an older report, two reports, a rerun, a bad session file), the kill
+#            switch, each staleness gate, the build, the struck id, the smoke
 #            test (fail, inconclusive, timeout, pass, once per id), one instance (already
 #            listed, unknown path, replacement, an old build that stays), the load check, and
-#            the plumbing (no instance, the lock, the ERR trap, log rotation); and unload.sh.
+#            the plumbing (no instance, the lock, the ERR trap, log rotation, the trimmed state
+#            files); and unload.sh.
 #   real     load.sh and unload.sh against the nested harness instance "scripts" (or
 #            $T9_HARNESS_INSTANCE) only: hyprctl is a wrapper around the harness's guarded
 #            hctl.sh that refuses any other instance, notifications go to a log, and the smoke
@@ -23,7 +25,8 @@
 #            its own). The gates are the real ones
 #            (/proc, readelf, pkg-config, version.h). A fresh load, an already listed build,
 #            open and close, unload.sh, the same id again, version.h mismatches on a running
-#            compositor, N successive ids (RSS, threads, fds), black-box checks for a stale
+#            compositor, N successive ids (RSS, threads, fds), each build's own counts in
+#            unload-counts (nothing left registered), black-box checks for a stale
 #            listener, handler or grab after the last unload, a build whose PLUGIN_INIT
 #            throws, and the crash-loop guard after a SIGKILL (strike) and a SIGTERM (clean
 #            exit, no strike).
@@ -384,7 +387,8 @@ part_fake() {
   session loaded $ID1 $PSIG; age "$ST/session" 600
   crash_report "$CR/hyprlandCrashReport778.txt" "$THEIRS"; age "$CR/hyprlandCrashReport778.txt" 300
   run load.sh
-  want_rc 0; want_no_strike $ID1; want_note low "não envolve"; want_calls hyprctl "plugin load $SO1" 1
+  want_rc 0; want_no_strike $ID1; want_note low "noutro plugin"; want_calls hyprctl "plugin load $SO1" 1
+  want_absent "$ST/hl-crashes"
   done_case
 
   world guard-report-us-in-log-tail # our file only in the log tail after the backtrace
@@ -392,7 +396,33 @@ part_fake() {
   crash_report "$CR/hyprlandCrashReport779.txt" "$THEIRS" "[omaspaces] build $ID1 ($OURS): pump"
   age "$CR/hyprlandCrashReport779.txt" 300
   run load.sh
-  want_rc 0; want_no_strike $ID1; want_note low "não envolve"
+  want_rc 0; want_no_strike $ID1; want_note low "noutro plugin"
+  done_case
+
+  # IN-04: Hyprland and system frames only (a render element of ours freed early and drawn later
+  # by Hyprland unwinds like this): the first such crash of an id is recorded, the second strikes.
+  world guard-report-hyprland-only  # first one: recorded in hl-crashes, no strike, loaded
+  session loaded $ID1 $PSIG; age "$ST/session" 600
+  crash_report "$CR/hyprlandCrashReport784.txt" "Hyprland" "[omaspaces] build $ID1 ($OURS): pump"
+  age "$CR/hyprlandCrashReport784.txt" 300
+  run load.sh
+  want_rc 0; want_no_strike $ID1; want_note normal "não mostra o Omaspaces nativo"; want_file "$ST/hl-crashes" "$ID1 $PSIG"
+  want_calls hyprctl "plugin load $SO1" 1
+  done_case
+
+  world guard-report-hyprland-only-other-id  # another id's earlier one does not count
+  session loaded $ID1 $PSIG; age "$ST/session" 600; echo "$ID2 $PSIG" > "$ST/hl-crashes"
+  crash_report "$CR/hyprlandCrashReport785.txt" "Hyprland"; age "$CR/hyprlandCrashReport785.txt" 300
+  run load.sh
+  want_rc 0; want_no_strike $ID1; want_note normal "não mostra o Omaspaces nativo"
+  want_file "$ST/hl-crashes" "$ID2 $PSIG"$'\n'"$ID1 $PSIG"
+  done_case
+
+  world guard-report-hyprland-only-twice  # the second one of the same id: strike
+  session loaded $ID1 $PSIG; age "$ST/session" 600; echo "$ID1 0123456789abcdef0123456789abcdef01234567_1796400000_3" > "$ST/hl-crashes"
+  crash_report "$CR/hyprlandCrashReport786.txt" "Hyprland"; age "$CR/hyprlandCrashReport786.txt" 300
+  run load.sh
+  want_rc 0; want_strike $ID1; want_note critical "segundo crash"; no_load
   done_case
 
   world guard-report-no-backtrace   # a report cut short: cannot clear us
@@ -430,10 +460,15 @@ part_fake() {
   want_rc 0; want_log "unreadable session"; want_no_strike $ID1; want_calls hyprctl "plugin load $SO1" 1
   done_case
 
-  world clean-exit-trim
+  world clean-exit-trim             # and the other files with a line per unload or crash
   for i in $(seq 1500); do echo "$ID2 $PSIG"; done > "$ST/clean-exit"
+  for i in $(seq 1500); do echo "$ID2 $PSIG"; done > "$ST/hl-crashes"
+  for i in $(seq 1500); do echo "$ID2 $PSIG listeners_live=0"; done > "$ST/unload-counts"
   run load.sh
-  want_rc 0; [[ $(wc -l < "$ST/clean-exit") == 200 ]] || bad "clean-exit has $(wc -l < "$ST/clean-exit") lines, want 200"
+  want_rc 0
+  for f in clean-exit hl-crashes unload-counts; do
+    [[ $(wc -l < "$ST/$f") == 200 ]] || bad "$f has $(wc -l < "$ST/$f") lines, want 200"
+  done
   done_case
 
   # -- staleness gates: each one refuses before the build, with a notification
@@ -828,6 +863,26 @@ presses() {  # FROM TO (CLOCK_MONOTONIC ns): "<count> <syms>" of the key presses
     END { printf "%d%s\n", n, s }' "$CLOG" 2> /dev/null || echo "0 (no log)"
 }
 want_clean_exit() { grep -qxF "$1 ${2:-$NSIG}" "$ST/clean-exit" 2> /dev/null || bad "clean-exit lacks '$1 ${2:-$NSIG}'"; }
+# The build's own count of what it registered in Hyprland and took out again, written at its
+# unload (gap d of M1, src/hooks.hpp; the same counts as the "hooks" line of hyprctl omaspaces
+# dump): nothing of it may stay registered. ID [SIG]; the line read goes into UNLOAD_COUNTS.
+UNLOAD_COUNTS=""
+want_unload_counts() {
+  local l why
+  l=$(grep -F "$1 ${2:-$NSIG} " "$ST/unload-counts" 2> /dev/null | tail -n1)
+  if [[ -z $l ]]; then bad "unload-counts lacks a line of '$1 ${2:-$NSIG}'"; return; fi
+  why=$(awk '{
+      for (i = 3; i <= NF; i++) { k = $i; sub(/=.*/, "", k); v = $i; sub(/^[^=]*=/, "", v); c[k] = v }
+      if (c["listeners_added"] + 0 == 0) w = w " listeners_added=0 (no count?)"
+      split("listeners_live timers_live dolaters_pending grabs_live", z, " ")
+      for (i in z) if (c[z[i]] != "0") w = w " " z[i] "=" c[z[i]]
+      split("handler_pushes:handler_removes lua_added:lua_removed hyprctl_added:hyprctl_removed events_added:events_removed dolaters_queued:dolaters_ran", p, " ")
+      for (i in p) { split(p[i], ab, ":"); if (c[ab[1]] != c[ab[2]] && !(ab[1] == "dolaters_queued" && c[ab[1]] + 0 >= c[ab[2]] + 0))
+          w = w " " ab[1] "=" c[ab[1]] "/" ab[2] "=" c[ab[2]] }
+      print w }' <<< "$l")
+  [[ -z $why ]] || bad "unload counts of $1:$why"
+  UNLOAD_COUNTS=${l#* * }
+}
 want_unknown_request() {
   local o; o=$(hc omaspaces state 2>&1)
   grep -qi 'unknown request' <<< "$o" || bad "hyprctl omaspaces state answers '${o:0:80}'"
@@ -954,9 +1009,9 @@ LUA
 
   bcase unload
   rl unload.sh
-  want_rc 0; want_listed ""; want_unknown_request; want_clean_exit "$ID_MAIN"
+  want_rc 0; want_listed ""; want_unknown_request; want_clean_exit "$ID_MAIN"; want_unload_counts "$ID_MAIN"
   want_absent "$ST/loaded-path"; want_absent "$ST/session"; want_note low "descarregado"
-  done_case
+  done_case "unload counts: $UNLOAD_COUNTS"
 
   bcase same-id-again               # the same path again: Hyprland loads it afresh
   rl load.sh
@@ -986,7 +1041,7 @@ LUA
     rl load.sh
     [[ $RC == 0 ]] || bad "#$n: load.sh exit $RC ($(tail -n1 "$ST/load.log"))"
     o=$(listed_ids_now); [[ $o == "$id" ]] || bad "#$n: listed '$o', want $id"
-    want_clean_exit "$(id_of "$prev")"
+    want_clean_exit "$(id_of "$prev")"; want_unload_counts "$(id_of "$prev")"
     hc eval 'hl.config({ plugin = { omaspaces = { debug_timing = 1 } } })' > /dev/null 2>&1
     toggle_check "#$n: "
     sleep 0.3
@@ -1023,7 +1078,7 @@ LUA
 
   bcase no-stale-after-unload       # listeners, handlers and grabs of all those builds are gone
   rl unload.sh
-  want_rc 0; want_listed ""; want_clean_exit "$(id_of "$prev")"
+  want_rc 0; want_listed ""; want_clean_exit "$(id_of "$prev")"; want_unload_counts "$(id_of "$prev")"
   sleep 0.5
   want_unknown_request
   tl0=$(fsize "$ST/timing.log"); b0=$(lines "$STATE/binds.log")
@@ -1037,13 +1092,14 @@ LUA
   [[ $(fsize "$ST/timing.log") == "$tl0" ]] || bad "the timing log grew after the unload: $(tail -c 200 "$ST/timing.log" | tr '\n' ';')"
   want_alive; want_no_crash
   read -r rss thr anon file < <(pstat "$npid"); fd=$(nfds "$npid"); tn=$(tnames "$npid")
-  # The plugin starts no thread of its own (src/ has none); the compositor and the GPU driver
-  # start some on first use (shader compilers, caches). So: no more threads than while loaded,
-  # and the names of those that are new since before the first load go into the report.
+  # The plugin's own threads, the two wallpaper decoders, are joined at its unload; the
+  # compositor and the GPU driver start some on first use (shader compilers, caches). So: no
+  # more threads than while loaded, and the names of those that are new since before the first
+  # load go into the report.
   tdv=$(tdiff "$tn0" "$tn")
   (( thr <= ${thr1:-$thr0} )) || bad "threads: $thr after the unload, $thr1 while loaded, $thr0 before the first load (${tdv:-same names})"
   (( fd - fd0 < NREL / 2 )) || bad "fds $fd0 -> $fd after $NREL reloads"
-  done_case "before every open and after every close of the $NREL builds the plugin saw no keyboard handler, owned key or seat grab ($INPUT_SEEN dumps); after the last unload: hyprctl command gone, Lua toggle unhandled, keys reach the client, no timing event on workspace switches, threads $thr0 before the first load, ${thr1:-?} while loaded, $thr after (new names since before the first load: ${tdv:-none}; while loaded: $(tdiff "$tn0" "${tn1:-}")), fds $fd0 -> $fd, RSS $rss0 -> $rss kB (anonymous $anon0 -> $anon)"
+  done_case "before every open and after every close of the $NREL builds the plugin saw no keyboard handler, owned key or seat grab ($INPUT_SEEN dumps); every build's own unload counts: nothing left registered (the last: $UNLOAD_COUNTS); after the last unload: hyprctl command gone, Lua toggle unhandled, keys reach the client, no timing event on workspace switches, threads $thr0 before the first load, ${thr1:-?} while loaded, $thr after (new names since before the first load: ${tdv:-none}; while loaded: $(tdiff "$tn0" "${tn1:-}")), fds $fd0 -> $fd, RSS $rss0 -> $rss kB (anonymous $anon0 -> $anon)"
 
   bcase refusing-build              # PLUGIN_INIT throws: not listed -> strike, session removed
   NEXT_SO=$STUB; b0=$(lines "$LOGS/hyprland.stdout.log")
