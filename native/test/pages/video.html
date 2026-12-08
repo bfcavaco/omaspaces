@@ -24,13 +24,17 @@
     bg=101418      background colour (RRGGBB)
     tag=NAME       added to every console line as tag=NAME (several windows in one
                    browser log; letters, digits, - and _ only)
+    resume=MS      log a "resume" event when an animation frame comes more than MS ms
+                   after the previous one (the page was not drawn, e.g. hidden; 0 = off)
 
   Console lines (Chrome writes them to stderr with --enable-logging=stderr):
-    OMASPACES-VIDEO t_ms=... raf=N raf_fps=F raf_maxgap_ms=G vis=visible
-      focus=1 v_time=S v_frames=N v_fps=F v_maxgap_ms=G dropped=N total=N
-      paused=0 ready=4
-    OMASPACES-VIDEO-EVENT t_ms=... name=visibilitychange|playing|pause|
-      waiting|stalled|error|ended|... [detail]
+    OMASPACES-VIDEO t_ms=... epoch_ms=... raf=N raf_fps=F raf_maxgap_ms=G
+      vis=visible focus=1 v_time=S v_frames=N v_fps=F v_maxgap_ms=G dropped=N
+      total=N paused=0 ready=4
+    OMASPACES-VIDEO-EVENT t_ms=... epoch_ms=... name=visibilitychange|playing|
+      pause|waiting|stalled|error|ended|resume|... [detail]
+  t_ms is performance.now(); epoch_ms is performance.timeOrigin + t_ms (the wall
+  clock, CLOCK_REALTIME, for matching against other logs).
   raf_* and v_* are measured over the last log period; v_frames counts
   requestVideoFrameCallback calls (frames the browser presented).
 -->
@@ -72,6 +76,8 @@
   const bg = /^[0-9a-fA-F]{6}$/.test(bgOpt) ? "#" + bgOpt : "#101418";
   const tagOpt = opt("tag", "");
   const tag = /^[A-Za-z0-9_-]{1,32}$/.test(tagOpt) ? " tag=" + tagOpt : "";
+  const resumeMs = Math.max(0, num("resume", 0));
+  const epoch = (t) => (performance.timeOrigin + t).toFixed(1);
   document.body.style.background = bg;
 
   const wrap = document.getElementById("wrap");
@@ -83,7 +89,8 @@
 
   const log = (line) => console.log(line + tag);
   const ev = (name, detail) => {
-    log(`OMASPACES-VIDEO-EVENT t_ms=${performance.now().toFixed(1)} name=${name}` + (detail ? " " + detail : ""));
+    const now = performance.now();
+    log(`OMASPACES-VIDEO-EVENT t_ms=${now.toFixed(1)} epoch_ms=${epoch(now)} name=${name}` + (detail ? " " + detail : ""));
   };
 
   // ------------------------------------------------------------ video
@@ -151,6 +158,7 @@
       const gap = ts - rafLast;
       rafMaxGap = Math.max(rafMaxGap, gap);
       rafMaxGapAll = Math.max(rafMaxGapAll, gap);
+      if (resumeMs > 0 && gap > resumeMs) ev("resume", `gap_ms=${gap.toFixed(1)} raf=${raf} frame_ms=${ts.toFixed(1)}`);
     }
     rafLast = ts;
     ctx.fillStyle = bg;
@@ -182,6 +190,7 @@
     const q2 = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
     const fields = {
       t_ms: now.toFixed(1),
+      epoch_ms: epoch(now),
       raf,
       raf_fps: (periodRaf / dt).toFixed(1),
       raf_maxgap_ms: rafMaxGap.toFixed(1),

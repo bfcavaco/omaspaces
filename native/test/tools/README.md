@@ -167,7 +167,9 @@ recordings show whether the layer is live; without it the surface is drawn
 once. `--output` takes a `wl_output` name (`NESTED-2`). SIGUSR1 unmaps
 (destroys the surface), the next SIGUSR1 maps it again; SIGINT/SIGTERM exit
 cleanly; the compositor's `closed` exits. Log events: `map`, `configure`,
-`closed`, `unmap`, `frame` (with `--log-frames`), `ws`, `slide_start`,
+`closed`, `unmap`, `frame` (with `--log-frames`), `s2` (a Socket2 workspace or
+monitor event arrived: `event=` and its arrival time `rx_ns=`), `ws` (the
+active workspace of `--output`, asked after that event), `slide_start`,
 `slide_end`, `exit`.
 
 Stand-ins for the shell's full-output layers (scene-live.sh):
@@ -184,7 +186,10 @@ Stand-ins for the shell's full-output layers (scene-live.sh):
   `DIR/wp-<id>.bgra` (else `DIR/wp-0.bgra`, else the colour) for the active
   workspace of `--output`, followed through the nested instance's Socket2
   events, with a horizontal easeOutQuint slide of `--slide-ms` (default 300,
-  0 switches at once) towards the higher id.
+  0 switches at once) towards the higher id. The slide's clock starts when the
+  Socket2 event arrived (`rx_ns` of the `s2` line), not after the Socket1 query
+  that follows it, as a client animating from the event would; `rx_ns` against
+  the compositor's change gives Socket2's delivery delay.
 
 ```sh
 $HS/run-client.sh wall $T/layerclient --layer background --namespace test-wall --color 203040 --output NESTED-1
@@ -350,7 +355,9 @@ Reads the plugin's `debug_timing` log (`hl.config({ plugin = { omaspaces =
 `$HARNESS_DIR/xdg/state/omaspaces`). Per output it prints: presented
 intervals in refresh periods (overall and inside zoom animations, with the
 count over 1.5 periods), key-to-first-frame latency (from the key's own time to
-the presentation of the first frame with e <= 0.95) with p50/p95/max, the
+the presentation of the first frame with e <= 0.95) with p50/p95/max, and the
+same to that frame's predicted presentation (`latency_pred_ms`, the `t=` of its
+`begin` line: in the harness the only time that stands for a vblank), the
 first frame's e against the curve, delta-e between consecutive presented
 frames against the curve's change between their timestamps, the prediction
 error |predicted t - presented| and render begin-to-post times. The first
@@ -470,7 +477,10 @@ video), `layout=split|video|canvas`, `loop=1`, `muted=1`, `rate=1`,
 `fit=contain|cover|fill`, `log=1` (seconds between status lines, 0 = events
 only), `title=0` (1: counters in the window title, visible with
 `hctl.sh -j clients`), `bg=RRGGBB`, `tag=NAME` (added to every console line,
-so several windows of one browser can share its log).
+so several windows of one browser can share its log), `resume=MS` (an event
+`name=resume gap_ms= raf= frame_ms=` when an animation frame comes more than MS
+ms after the previous one: the page was not drawn, for example while hidden;
+T3 uses it for the browser's first frame after the overview opens).
 
 `app.html` stands in for the quiet windows of a desktop (mail, chat, `--app`
 windows): a header with a clock that changes once per second, a sidebar and a
@@ -481,13 +491,15 @@ It logs to the console, which Chrome writes to stderr with
 `--enable-logging=stderr`:
 
 ```
-OMASPACES-VIDEO t_ms=5047.4 raf=298 raf_fps=60.0 raf_maxgap_ms=17.2 vis=visible focus=1 v_time=4.936
+OMASPACES-VIDEO t_ms=5047.4 epoch_ms=... raf=298 raf_fps=60.0 raf_maxgap_ms=17.2 vis=visible focus=1 v_time=4.936
   v_frames=254 v_fps=60.0 v_maxgap_ms=17.2 v_presented=296 dropped=4 total=301 paused=0 ready=4
-OMASPACES-VIDEO-EVENT t_ms=... name=visibilitychange vis=hidden
+OMASPACES-VIDEO-EVENT t_ms=... epoch_ms=... name=visibilitychange vis=hidden
 ```
 
 `raf_*` and `v_*` cover the last period; `v_frames` counts
-`requestVideoFrameCallback` calls. Make the video with ffmpeg in the harness
+`requestVideoFrameCallback` calls. `epoch_ms` is `performance.timeOrigin +
+t_ms`, the wall clock (`CLOCK_REALTIME`) in ms, for matching the lines against
+the timing log (`CLOCK_MONOTONIC`: add the offset between the two clocks). Make the video with ffmpeg in the harness
 instance folder, never in the repository, and run the browser only inside the
 harness, through `run-client.sh`, with a profile (and home) under the instance
 folder, or the page opens in the live browser:

@@ -42,6 +42,14 @@ done > "$STATE/live.sigs"
 echo "__no_live_instance__" >> "$STATE/live.sigs"   # never empty
 note "existing instance(s), never touched: $(grep -v __ "$STATE/live.sigs" | sort -u | tr '\n' ' ')"
 
+# A process just started through setsid/env can read as an empty command line while it is in
+# the middle of an exec: only a second failed check, 0.3 s later, means it died.
+started_alive() {  # PID NEEDLE
+  pid_is "$1" "$2" && return 0
+  sleep 0.3
+  pid_is "$1" "$2"
+}
+
 # 2. Headless sway host (private runtime dir, GPU render node, no seat).
 setsid env -i "${SWAY_ENV[@]}" sway -c "$SWAY_CONF" > "$LOGS/sway.log" 2>&1 < /dev/null &
 SWAY_PID=$!
@@ -50,7 +58,7 @@ host_wl=""
 for _ in $(seq 100); do
   host_wl=$(find "$HOSTRUN" -maxdepth 1 -type s -name 'wayland-*' -printf '%f\n' 2>/dev/null | head -n1)
   [[ -n $host_wl ]] && break
-  pid_is "$SWAY_PID" "$SWAY_CONF" || die "sway host died, see $LOGS/sway.log"
+  started_alive "$SWAY_PID" "$SWAY_CONF" || die "sway host died, see $LOGS/sway.log"
   sleep 0.1
 done
 [[ -n $host_wl ]] || die "sway host socket did not appear, see $LOGS/sway.log"
@@ -81,7 +89,7 @@ for _ in $(seq 150); do
     wl=$(sed -n 2p "$lock")
   done
   [[ -n $sig && -S $RUNTIME/hypr/$sig/.socket.sock && -n ${wl:-} ]] && break
-  pid_is "$HYPR_PID" "$HYPR_CONF" || die "nested Hyprland died, see $LOGS/hyprland.stdout.log"
+  started_alive "$HYPR_PID" "$HYPR_CONF" || die "nested Hyprland died, see $LOGS/hyprland.stdout.log"
   sleep 0.1
 done
 [[ -n $sig ]] || die "nested Hyprland did not register an instance, see $LOGS/hyprland.stdout.log"

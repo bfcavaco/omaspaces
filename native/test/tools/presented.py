@@ -11,7 +11,9 @@ Prints, per output:
     missed), overall and inside zoom animations;
   * key -> first frame latency: for every Alt+Up that opened the overview, the
     time from the key's own timestamp to the presentation of the first frame
-    with e <= 0.95 (--threshold), with p50/p95/max;
+    with e <= 0.95 (--threshold), with p50/p95/max; also to that frame's
+    predicted presentation time (begin t=), where the harness's "presented"
+    (the commit) says nothing about the vblank;
   * the first presented frame after each key and its e against the curve, at
     its presentation time and at the time the plugin predicted (begin t=);
   * delta-e: for consecutive presented frames inside an animation, the change
@@ -517,7 +519,7 @@ def analyse(mons, keys, opens, model, args):
         r["over_1_5_periods_in_animation"] = sum(1 for a, b in anim if b["ts"] - a["ts"] > 1.5 * period)
         r["max_interval_ms"] = max(((b["ts"] - a["ts"]) / 1e6 for a, b in iv), default=None)
 
-        lat, first_err, first_err_pred, missing = [], [], [], 0
+        lat, lat_pred, first_err, first_err_pred, missing = [], [], [], [], 0
         per_key = []
         for k in opens:
             hit = next((f for f in frames if f["ts"] >= k["ns"] and f["e"] is not None and f["e"] <= args.threshold
@@ -536,6 +538,9 @@ def analyse(mons, keys, opens, model, args):
             else:
                 entry["latency_ms"] = (hit["ts"] - k["ns"]) / 1e6
                 lat.append(entry["latency_ms"])
+                if hit["pred"] is not None:  # to the presentation time the plugin predicted for it
+                    entry["latency_pred_ms"] = (hit["pred"] - k["ns"]) / 1e6
+                    lat_pred.append(entry["latency_pred_ms"])
             if first is not None and first["ts"] - k["ns"] <= args.window_ms * 1e6:
                 exp = model.value(first["ts"]) if model.segs else None
                 entry["first_frame_ms"] = (first["ts"] - k["ns"]) / 1e6
@@ -552,6 +557,8 @@ def analyse(mons, keys, opens, model, args):
             per_key.append(entry)
         r["latency_ms"] = {"n": len(lat), "missing": missing, "p50": pct(lat, 50), "p95": pct(lat, 95),
                            "max": max(lat) if lat else None, "min": min(lat) if lat else None}
+        r["latency_pred_ms"] = {"n": len(lat_pred), "p50": pct(lat_pred, 50), "p95": pct(lat_pred, 95),
+                                "max": max(lat_pred) if lat_pred else None}
         r["first_frame_e_error"] = {"n": len(first_err), "max": max(first_err) if first_err else None,
                                     "within_10pct": sum(1 for x in first_err if x <= 0.10)}
         r["first_frame_e_error_at_predicted"] = {"n": len(first_err_pred), "max": max(first_err_pred) if first_err_pred else None,
@@ -635,6 +642,10 @@ def print_report(rep, skipped, unknown, file=sys.stdout):
         lat = r["latency_ms"]
         p(f"  key -> first frame with e <= threshold: n {lat['n']}, missing {lat['missing']}, "
           f"p50 {fmt_ms(lat['p50'])} ms, p95 {fmt_ms(lat['p95'])} ms, max {fmt_ms(lat['max'])} ms")
+        lp = r.get("latency_pred_ms")
+        if lp and lp["n"]:
+            p(f"  ... to its predicted presentation: p50 {fmt_ms(lp['p50'])} ms, p95 {fmt_ms(lp['p95'])} ms, "
+              f"max {fmt_ms(lp['max'])} ms")
         fe = r["first_frame_e_error"]
         if fe["n"]:
             p(f"  first frame after the key: e within 10% of the curve in {fe['within_10pct']}/{fe['n']} "

@@ -179,7 +179,7 @@ if (( browser )); then
       --autoplay-policy=no-user-gesture-required --enable-logging=stderr --v=0 --new-window "$3"
   }
   P="file://$(readlink -f "$HARNESS_SRC/../pages")"
-  chrome 13 chrome "$P/video.html?src=file://$CACHE/test.webm&layout=split&log=0.1&tag=w13"
+  chrome 13 chrome "$P/video.html?src=file://$CACHE/test.webm&layout=split&log=0.1&resume=50&tag=w13"
   chrome 24 web24 "$P/app.html?name=Browser%2024&hue=210&tag=w24"
   chrome 35 web35 "$P/app.html?name=Browser%2035&hue=30&tag=w35"
   hue=0
