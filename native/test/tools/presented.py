@@ -8,7 +8,9 @@ usage: python3 -I presented.py [OPTIONS] LOG [LOG...]
 
 Prints, per output:
   * presented intervals in refresh periods (histogram; "1x" = no refresh
-    missed), overall and inside zoom animations;
+    missed), overall and inside zoom animations; each interval over 1.5
+    refreshes inside an animation with its likely cause from the render lines
+    (see classify_gap: plugin-draw, slow-render, busy, skipped, stall);
   * key -> first frame latency: for every Alt+Up that opened the overview, the
     time from the key's own timestamp to the presentation of the first frame
     with e <= 0.95 (--threshold), with p50/p95/max; also to that frame's
@@ -42,11 +44,14 @@ matched without case and punctuation:
   render      render_begin, begin, frame             (mon= t=|predicted= e= serial=)
   presented   presented, present, presentation      (mon= t=|when=|ts= [e=] [serial=])
   render end  render_post, post                      (mon= [serial=])
+  draw        draw                                   (mon= cpu_us=: the plugin's draw, summed per frame)
 Monitor keys: mon, monitor, m, output. Times are ns; values in ms or us are
 converted by the unit that puts them closest to the line's own timestamp.
 Any line may carry hz=, refresh_hz=, refresh_mhz= or period_ns= for its
-monitor. Curves: easeOutQuint (default, bezier 0.23,1,0.32,1), qml
-(0.3,0,0.15,1), outCubic, linear, or bezier:x1,y1,x2,y2. When the log has no
+monitor. A render is paired with the next presentation of its monitor (not
+with one more than 250 ms later: a log cut into windows). Curves:
+easeOutQuint (default, bezier 0.23,1,0.32,1), qml (0.3,0,0.15,1), outCubic,
+linear, or bezier:x1,y1,x2,y2. When the log has no
 segment lines (the plugin writes none), segments are inferred from the toggles
 with the plugin's rules (open: 1 -> 0 in --open-ms from the anchor; a toggle
 while opening/open reverses to 1 in max(refresh, --close-ms*(1-e0)); a toggle
@@ -193,6 +198,7 @@ EVENTS = {
     "begin": {"renderbegin", "begin", "frame", "renderstart", "rb"},
     "post": {"renderpost", "post", "renderend"},
     "presented": {"presented", "present", "presentation"},
+    "draw": {"draw"},
 }
 EVENT_OF = {alias: kind for kind, aliases in EVENTS.items() for alias in aliases}
 # Other events of the design's log (section 11.1) that this script counts but does not analyse.
@@ -405,6 +411,11 @@ def build(events, args):
             p = mons[ev.mon]["pending"]
             if p is not None and p.get("post") is None:
                 p["post"] = ev.ns
+        elif ev.kind == "draw" and ev.mon is not None:
+            p = mons[ev.mon]["pending"]
+            cpu = ev.getnum("cpuus", "cpu")
+            if p is not None and cpu is not None:
+                p["cpu_us"] = p.get("cpu_us", 0.0) + cpu
         elif ev.kind == "presented" and ev.mon is not None:
             m = mons[ev.mon]
             ts = ev.time("t", "when", "ts", "presented", "time") or ev.ns
@@ -412,11 +423,14 @@ def build(events, args):
             serial = ev.get("serial", "seq", "n")
             if p is not None and serial is not None and p["serial"] is not None and p["serial"] != serial:
                 p = None  # the render that was presented is not the last one logged
+            if p is not None and ts - p["begin"] > 250e6:
+                p = None  # a render left without its presentation (a log cut into windows, an idle gap)
             e = ev.getnum("e", "zoom", "ez")
             if e is None and p is not None:
                 e = p["e"]
             m["frames"].append({"ts": ts, "e": e, "pred": p["pred"] if p else None,
-                                "begin": p["begin"] if p else None, "post": p.get("post") if p else None})
+                                "begin": p["begin"] if p else None, "post": p.get("post") if p else None,
+                                "cpu_us": p.get("cpu_us") if p else None})
             m["pending"] = None
 
     for m in mons.values():
@@ -497,9 +511,43 @@ def build(events, args):
     return mons, keys, opens, model, logged_segments
 
 
+# A presented interval over 1.5 refreshes and what the log says about its cause, from the renders
+# (begin -> post, every output: they share one thread) that overlap it:
+#   plugin-draw  a plugin draw (the draw lines' cpu_us) of >= 2 ms, or plugin draws filling
+#                >= 25 % of the interval
+#   slow-render  one render took >= 0.75 refresh while the plugin's draw in it was short
+#   busy         the renders of all outputs filled >= 50 % of the interval: the render thread was
+#                saturated (with short plugin draws)
+#   skipped      other outputs rendered in the interval, the thread was mostly idle, and this one
+#                began no frame: no frame was asked for this output in time
+#   stall        nothing was rendered on any output in the interval (the compositor or the host)
+# In the nested headless harness, slow-render, busy and stall are the harness's rendering and
+# scheduling (judged on real page flips); plugin-draw and skipped point at the plugin.
+def classify_gap(name, a, b, renders, period):
+    lo, hi = a["ts"], b["ts"]
+    inside = [r for r in renders if r[0] < hi and r[1] > lo]  # (begin, post, mon, cpu_us)
+    span = max(1, hi - lo)
+    busy = sum(min(r[1], hi) - max(r[0], lo) for r in inside) / span
+    plugin = sum((r[3] or 0) * 1e3 for r in inside) / span
+    heavy = max(inside, key=lambda r: r[3] or 0, default=None)
+    if heavy is not None and ((heavy[3] or 0) >= 2000 or plugin >= 0.25):
+        return "plugin-draw", f"mon {heavy[2]}: plugin draw {heavy[3] / 1000:.2f} ms; plugin draws {100 * plugin:.0f}% of the interval"
+    slow = [r for r in inside if r[1] - r[0] >= 0.75 * period]
+    if slow:
+        r = max(slow, key=lambda r: r[1] - r[0])
+        return "slow-render", f"mon {r[2]}: render {(r[1] - r[0]) / 1e6:.1f} ms, plugin draw {(r[3] or 0) / 1000:.2f} ms"
+    if busy >= 0.5:
+        return "busy", f"renders filled {100 * busy:.0f}% of the interval, plugin draws {100 * plugin:.1f}%"
+    if any(r[2] != name for r in inside):
+        return "skipped", f"other outputs rendered, renders filled {100 * busy:.0f}% of the interval"
+    return "stall", "no output rendered in the interval"
+
+
 def analyse(mons, keys, opens, model, args):
     report = {"outputs": {}, "keys": len(keys), "open_keys": len(opens),
               "segments": [repr(s) for s in model.segs[:50]]}
+    renders = sorted((f["begin"], f["post"], name, f.get("cpu_us")) for name, m in mons.items()
+                     for f in m["frames"] if f.get("begin") and f.get("post"))
     for name in sorted(mons):
         m = mons[name]
         frames, period = m["frames"], 1e9 / m["hz"]
@@ -517,6 +565,14 @@ def analyse(mons, keys, opens, model, args):
         r["intervals_in_animation"] = dict(sorted(hist_anim.items()))
         r["over_1_5_periods"] = sum(1 for a, b in iv if b["ts"] - a["ts"] > 1.5 * period)
         r["over_1_5_periods_in_animation"] = sum(1 for a, b in anim if b["ts"] - a["ts"] > 1.5 * period)
+        gaps = []
+        for a, b in anim:
+            if b["ts"] - a["ts"] > 1.5 * period:
+                cause, detail = classify_gap(name, a, b, renders, period)
+                gaps.append({"from_ns": a["ts"], "to_ns": b["ts"], "ms": round((b["ts"] - a["ts"]) / 1e6, 2),
+                             "cause": cause, "detail": detail})
+        r["over_1_5_in_animation_gaps"] = gaps
+        r["over_1_5_causes"] = dict(sorted(Counter(g["cause"] for g in gaps).items()))
         r["max_interval_ms"] = max(((b["ts"] - a["ts"]) / 1e6 for a, b in iv), default=None)
 
         lat, lat_pred, first_err, first_err_pred, missing = [], [], [], [], 0
@@ -639,6 +695,8 @@ def print_report(rep, skipped, unknown, file=sys.stdout):
         p(f"  intervals in refresh periods: {fmt(r['intervals'])}   (max {fmt_ms(r['max_interval_ms'])} ms)")
         p(f"  ... inside animations:        {fmt(r['intervals_in_animation'])}   "
           f"(> 1.5 periods: {r['over_1_5_periods_in_animation']})")
+        for g in r.get("over_1_5_in_animation_gaps", [])[:8]:
+            p(f"      {g['ms']:.1f} ms at {g['from_ns']}: {g['cause']} ({g['detail']})")
         lat = r["latency_ms"]
         p(f"  key -> first frame with e <= threshold: n {lat['n']}, missing {lat['missing']}, "
           f"p50 {fmt_ms(lat['p50'])} ms, p95 {fmt_ms(lat['p95'])} ms, max {fmt_ms(lat['max'])} ms")
@@ -772,7 +830,29 @@ def selftest():
                           ("C", "bare toggles: anchor from the key, direction by alternation")):
         print(f"==== variant {variant}: {what}")
         rc |= selftest_variant(variant, verbose=variant == "A")
+    rc |= selftest_gaps()
     print("\nselftest ok" if rc == 0 else "\nSELFTEST FAILED")
+    return rc
+
+
+def selftest_gaps():
+    """classify_gap on hand-made renders, one per cause (output "2" misses a refresh)."""
+    print("==== long intervals: causes")
+    period, ms, rc = 1e9 / DEFAULT_HZ, 1e6, 0
+    def r(b, d, mon, cpu=50.0):
+        return (int(b), int(b + d), mon, cpu)
+    cases = {
+        "skipped": [r(1 * ms, 1 * ms, "1"), r(3 * ms, 1 * ms, "3"), r(period + 1 * ms, 1 * ms, "1")],
+        "slow-render": [r(1 * ms, 15 * ms, "1"), r(17 * ms, 1 * ms, "3")],
+        "busy": [r(0.5 * ms, 9 * ms, "1"), r(10 * ms, 9 * ms, "3"), r(20 * ms, 9 * ms, "1")],
+        "plugin-draw": [r(1 * ms, 4 * ms, "1", cpu=2500.0)],
+        "stall": [],
+    }
+    for want, renders in cases.items():
+        got, detail = classify_gap("2", {"ts": 0}, {"ts": int(2 * period)}, sorted(renders), period)
+        ok = got == want
+        rc |= 0 if ok else 1
+        print(f"  {'ok ' if ok else 'BAD'} {want}: {got} ({detail})")
     return rc
 
 

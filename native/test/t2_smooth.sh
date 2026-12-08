@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # T2 smoothness (design §11.2, R1; O24). Scene m1 with its clients running (mpv on 21, moving
 # layers on 11 and 31) plus a small floating conflog on 11 that redraws every frame: its frame
-# callbacks give the compositor's own pacing with the overview closed (the baseline).
+# callbacks give the compositor's own pacing with the overview closed (the baseline, reported).
 # Runs (--quick 4, --full 20): Alt+Up, 2 s of mosaic, Alt+Up (the 300 ms open and the 220 ms
 # close); then a double press (Alt+Up, a gap of 50, 100 or 150 ms in turn, Alt+Up).
 # Per kind (open-close, double), presented.py on the timing log of its runs:
 #   <kind>-intervals  no presented interval over 1.5 refreshes inside an animation, on any output.
-#                     PASS when there is none; FAIL when there is one and the baseline has none;
-#                     RELATIVE when the harness misses refreshes on its own (the baseline has
-#                     intervals over 1.5 refreshes too)
+#                     PASS when there is none. presented.py classifies each one from the timing
+#                     log: FAIL when the plugin's draws took >= 2 ms (or a quarter of it), or when
+#                     the output began no frame while the render thread was mostly idle (no frame
+#                     was asked for); RELATIVE when each one comes with a slow render of the nested
+#                     compositor (one begin -> post >= 0.75 refresh, any output: they share one
+#                     thread), a saturated render thread (renders filling half the interval) or
+#                     nothing rendered at all (a stall of the compositor or the host), with short
+#                     plugin draws: the harness's rendering, not the plugin's pacing
 #   <kind>-delta-e    delta-e between consecutive frames within 10 % of the curve's change between
 #                     their predicted presentation times (PASS/FAIL; at the presented times for
 #                     reference)
@@ -84,6 +89,25 @@ with open(f"{ev}/baseline.tsv", "w") as f:
 base = f"baseline (overview closed, t2-clog frame callbacks on NESTED-1, 3 s): {len(iv)} intervals, {base_over} over 1.5 refreshes"
 print(f"baseline 3 {base}; max {max(iv) / 1e6 if iv else 0:.1f} ms")
 
+# Mosaic pacing: presented intervals of the 2 s OPEN windows (the same tiles as the animations,
+# no animation: what the harness renders on time).
+mos = [(int(r[5]), int(r[6])) for r in rows if r[0] == "open-close"]
+per = {}
+for l in lines:
+    p = l.split()
+    if len(p) > 2 and p[1] == "presented" and any(a <= int(p[0]) <= b for a, b in mos):
+        kv = dict(x.split("=", 1) for x in p[2:] if "=" in x)
+        per.setdefault(kv.get("mon"), []).append(int(kv.get("t", p[0])))
+parts, mos_over, mos_n = [], 0, 0
+for m, ts in sorted(per.items()):
+    ts.sort()
+    ivs = [b - a for a, b in zip(ts, ts[1:]) if b - a < 0.5e9]
+    one = sum(1 for x in ivs if round(x / period) <= 1)
+    mos_over += sum(1 for x in ivs if x > 1.5 * period)
+    mos_n += len(ivs)
+    parts.append(f"mon {m}: {one}/{len(ivs)} at 1x ({100 * one / max(1, len(ivs)):.1f}%)")
+mosaic_txt = f"{mos_over} intervals over 1.5 refreshes in {mos_n}"
+
 for kind in ("open-close", "double"):
     win = [(int(r[3]), int(r[4])) for r in rows if r[0] == kind]
     sel = [l for l in lines if any(a <= ns(l) <= b for a, b in win)]
@@ -100,8 +124,18 @@ for kind in ("open-close", "double"):
     outs = sorted(rep["outputs"].items())
     over = sum(o["over_1_5_periods_in_animation"] for _, o in outs)
     hist = "; ".join(f"mon {m}: " + ", ".join(f"{k}x {v}" for k, v in o["intervals_in_animation"].items()) for m, o in outs)
-    status = 0 if over == 0 else (2 if base_over else 1)
-    print(f"{kind}-intervals {status} {len(win)} runs; intervals inside animations: {hist}; over 1.5 refreshes: {over}; {base}")
+    gaps = [(m, g) for m, o in outs for g in o.get("over_1_5_in_animation_gaps", [])]
+    judged = [x for x in gaps if x[1]["cause"] in ("plugin-draw", "skipped")]
+    causes = {}
+    for _, g in gaps:
+        causes[g["cause"]] = causes.get(g["cause"], 0) + 1
+    status = 0 if over == 0 else (1 if judged or len(gaps) != over else 2)
+    why = ""
+    if gaps:
+        why = (" (" + ", ".join(f"{k} {v}" for k, v in sorted(causes.items())) + "; "
+               + "; ".join(f"mon {m} {g['ms']:.1f} ms: {g['cause']}, {g['detail']}" for m, g in (judged or gaps)[:3]) + ")")
+    print(f"{kind}-intervals {status} {len(win)} runs; intervals inside animations: {hist}; over 1.5 refreshes: {over}{why}; "
+          f"mosaic (the same tiles, no animation): {mosaic_txt}")
     dp = {m: o["delta_e_at_predicted"] for m, o in outs}
     da = {m: o["delta_e"] for m, o in outs}
     ok = all(v["pairs"] > 0 and v["pairs"] == v["within_tolerance"] for v in dp.values()) and len(dp) == 3
@@ -115,20 +149,6 @@ for kind in ("open-close", "double"):
           + ", ".join(f"mon {m}: p50 {f(v['p50'])} p95 {f(v['p95'])} max {f(v['max'])}" for m, v in pe.items())
           + " (target p95 <= 2 ms on real page flips)")
 
-# Mosaic pacing: presented intervals of the 2 s OPEN windows.
-mos = [(int(r[5]), int(r[6])) for r in rows if r[0] == "open-close"]
-per = {}
-for l in lines:
-    p = l.split()
-    if len(p) > 2 and p[1] == "presented" and any(a <= int(p[0]) <= b for a, b in mos):
-        kv = dict(x.split("=", 1) for x in p[2:] if "=" in x)
-        per.setdefault(kv.get("mon"), []).append(int(kv.get("t", p[0])))
-parts = []
-for m, ts in sorted(per.items()):
-    ts.sort()
-    ivs = [b - a for a, b in zip(ts, ts[1:]) if b - a < 0.5e9]
-    one = sum(1 for x in ivs if round(x / period) <= 1)
-    parts.append(f"mon {m}: {one}/{len(ivs)} at 1x ({100 * one / max(1, len(ivs)):.1f}%)")
 print("mosaic 2 presented intervals in the 2 s mosaics: " + "; ".join(parts) + " (target >= 99.5% at 1x, judged in T8)")
 PY
 while read -r name ok detail; do

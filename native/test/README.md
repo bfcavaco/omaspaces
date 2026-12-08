@@ -66,8 +66,8 @@ SUMMARY T4 pass=42 fail=0 relative=0 seconds=34 evidence=/home/.../tests-t4-2570
   measured in M1. These numbers are compared between builds, and the absolute
   ones are confirmed on real page flips (§11.3, a second VT). A check that is
   judged when the harness keeps up turns RELATIVE only when it does not (T3's
-  rates below 57 frames per second, T2's intervals when the closed baseline
-  misses refreshes too).
+  rates below 57 frames per second; T2's long intervals when the timing log
+  shows a slow or saturated render thread, not the plugin, behind each one).
 * `INFO`: context (active workspaces, the instance, a baseline).
 * `ERROR`: the test could not run (the scene did not start, the build did not
   load, a client did not map); no verdict. Status 2.
@@ -92,7 +92,7 @@ are stopped); remove old ones by hand.
 | Test | Design | Scene | What | `--quick` / `--full` |
 |---|---|---|---|---|
 | T1 `t1_latency.sh` | R1 | m1 + a 60 fps mpv on 11 and 31 | Alt+Up at random phases: cold after a load, cold after a config reload, idle (clients frozen), busy (a flip pending everywhere); frames, the first frame after the key, its e, latency (RELATIVE) | presses 1+1+6+6 / 3+3+25+25 |
-| T2 `t2_smooth.sh` | R1, O24 | m1 + a floating conflog | open, 2 s mosaic, close; double presses 50/100/150 ms; intervals over 1.5 refreshes against a closed baseline, delta-e at the predicted times, prediction error (RELATIVE) | 4 / 20 runs of each |
+| T2 `t2_smooth.sh` | R1, O24 | m1 + a floating conflog | open, 2 s mosaic, close; double presses 50/100/150 ms; intervals over 1.5 refreshes (each with its cause from the timing log), delta-e at the predicted times, prediction error (RELATIVE) | 4 / 20 runs of each |
 | T3 `t3_live.sh` | R3 | live (Chrome) + mpv, a counter, conflogs | hidden clients keep drawing while open: first commit after the key, mpv rate and drops, conflog rates, `suspended` configures, the browser's first frame and rate (RELATIVE), a pass-through switch and a window move while open; a light phase at full rate | 3 / 10 opens (+2 light) |
 | T4 `t4_double.sh` | R4 | m1, frozen | a second press at 0 ... 300 ms and triple presses: end state in time, screen equal to the reference, nothing drawn after CLOSED, e continuous | 2 / 20 runs per case |
 | T5 `t5_handover.sh` | R5, §9.4 | live-light, frozen | the last overview frame against the first plain frame (framecap), with and without a switch; the cover; no nested pre-blur; a moved workspace | 4-10 / 10-24 runs per case |
@@ -161,3 +161,52 @@ Rules the tests keep, and pitfalls they work around:
   `CLOCK_MONOTONIC` before comparing with the timing log (T3 does).
 * One instance at a time per runner, named with its prefix; stop it on every
   path (`acc_done`, `acc_error` and the EXIT trap do).
+
+## Dry runs (build fcead38d6c1d, 2026-12-08)
+
+`accept.sh --quick`: 8 min 26 s. `accept.sh --full`: 18 min 33 s. One
+instance at a time, on a machine where other harness instances were running
+too. Counts are pass / fail / relative and the seconds each test took:
+
+| Test | `--quick` | `--full` |
+|---|---|---|
+| T1 | 13 / 0 / 4, 28 s | 13 / 0 / 4, 92 s |
+| T2 | 5 / 0 / 3, 27 s | 4 / 0 / 4, 98 s (\*) |
+| T3 | 10 / 0 / 5, 37 s | 10 / 0 / 5, 66 s |
+| T4 | 42 / 0 / 0, 35 s | 42 / 0 / 0, 280 s |
+| T5 | 15 / 3 / 2, 48 s | 15 / 4 / 1, 103 s |
+| T6 | 15 / 6 / 0, 104 s | 15 / 6 / 0, 129 s |
+| T7 | 27 / 5 / 0, 176 s | 27 / 5 / 0, 188 s |
+| T8 | 3 / 0 / 8, 41 s | 3 / 0 / 8, 102 s |
+| T9 | 58 / 0 / 0, 10 s (fake, symgate) | 72 / 0 / 0, 55 s |
+
+(\*) Run again on its own after T2 got its per-interval causes: in the suite's
+full run, its 6 long intervals (all slow renders of NESTED-1, 14-17 ms with
+the plugin's draw under 0.1 ms) had been 2 FAILs.
+
+The failing checks are the build's; each failed in both runs:
+
+* T5 `plain-long-handover` (and `plain-handover` when a last frame at e = 1 is
+  caught): the last overview frames of a close, at e = 1.00000 to five
+  decimals but not exactly 1, lack the last pixel row and column of the window
+  on NESTED-3 (its bottom and right border pixels show the wallpaper), so the
+  picture changes by one pixel at the handover. A last frame at exactly e = 1
+  matches (an earlier run caught one: no difference), so a run whose last
+  frames all land exactly on 1 passes.
+* T5 `switch-handover`, `switch-cover`: the cover after a switch shows the
+  wallpaper from a texture at a quarter of the output's width and height,
+  upscaled (a mean difference of 2.1 levels over about 830,000 pixels against
+  the desktop that follows; the reference downscaled to a quarter and back
+  matches the cover to 0.6).
+* T6 `tile-click-NESTED-1/2/3`: a click on the right-hand tiles (15, 25, 35)
+  does not commit: they lie under the shell's 640x1440 notifications layer,
+  and the plugin tests the layer's geometry, not its input region.
+* T6 `lone-alt` (O22), `leave` and `follow-mouse-1` (O21): a lone-Alt client
+  toggles its menu over an Alt+Up open and close; the client under the pointer
+  gets no pointer leave at open; with follow_mouse 1, an open and an Escape
+  close move the keyboard focus to the window under the pointer.
+* T7 `winclose` and `wsdestroy` in OPENING, OPEN and CLOSING (in CLOSING it
+  depends on timing whether the tile is still drawn): when a window of a drawn
+  tile closes while the overview is visible, Hyprland logs 8-16 times
+  "CFullscreenController::isFullscreen ... doesn't have FS handler assinged.
+  This should never happen" (none while closed).

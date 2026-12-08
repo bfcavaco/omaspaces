@@ -354,7 +354,8 @@ Reads the plugin's `debug_timing` log (`hl.config({ plugin = { omaspaces =
 `$XDG_STATE_HOME/omaspaces`, which in the harness is
 `$HARNESS_DIR/xdg/state/omaspaces`). Per output it prints: presented
 intervals in refresh periods (overall and inside zoom animations, with the
-count over 1.5 periods), key-to-first-frame latency (from the key's own time to
+count over 1.5 periods and the likely cause of each one, see below),
+key-to-first-frame latency (from the key's own time to
 the presentation of the first frame with e <= 0.95) with p50/p95/max, and the
 same to that frame's predicted presentation (`latency_pred_ms`, the `t=` of its
 `begin` line: in the harness the only time that stands for a vblank), the
@@ -388,11 +389,14 @@ how they are read:
 | segment | (none) | `segment`, `seg`, `retarget`, `anim`, `zoom` | `from= to= start= dur_ms=\|dur= curve=` |
 | render begin | `begin mon= render= ctx= snap= cap= t= lead_ms= state= e=` | `render_begin`, `frame` | `mon= t=` (predicted presentation) `e=` |
 | render end | `post` | `render_post` | `mon=` |
+| plugin draw | `draw mon= stage= ... cpu_us=` | | `mon= cpu_us=` (the plugin's own draw time, summed per frame) |
 | presented | `presented mon= t= state=` | `present`, `presentation` | `mon= t=` |
 
 `pump`, `wake`, `preblur`, `culled`, `fault`, `load` and `unload` are counted
-as "not analysed"; the plugin's other events (`draw`, `input`, `keyact`, ...),
-unknown events and malformed lines are counted and skipped. Times in ms or us
+as "not analysed"; the plugin's other events (`input`, `keyact`, ...),
+unknown events and malformed lines are counted and skipped. A render is paired
+with the next presentation of its output, never with one more than 250 ms
+later (a log cut into windows, as the tests do). Times in ms or us
 are converted to ns by the unit that puts them closest to the line's own
 timestamp. Curves: `easeOutQuint` (default, bezier 0.23,1,0.32,1), `qml`
 (0.3,0,0.15,1), `outCubic`, `linear`, `bezier:x1,y1,x2,y2`. The plugin writes no
@@ -402,6 +406,19 @@ reverses to 1 in max(1 refresh, `--close-ms` x (1 - e0)); while closing, back to
 0 in max(1 refresh, `--open-ms` x e0). Declined toggles and toggles that change
 nothing are skipped. Each opening from the closed desktop takes one key for the
 latency: the last one stamped from 50 ms before its start to 1 ms after.
+
+**Long intervals.** Each presented interval over 1.5 refreshes inside an
+animation is listed (JSON: `over_1_5_in_animation_gaps`, counted in
+`over_1_5_causes`) with its likely cause, read from the renders (begin -> post,
+any output: they share one thread) that overlap it: `plugin-draw` (a plugin
+draw of 2 ms or more, or plugin draws filling a quarter of the interval),
+`slow-render` (one render of 0.75 refresh or more while the plugin's draw in
+it was short), `busy` (the renders filled half the interval or more),
+`skipped` (other outputs rendered, the thread was mostly idle, and this output
+began no frame: no frame was asked for it in time) and `stall` (nothing was
+rendered on any output). In the nested harness `slow-render`, `busy` and
+`stall` are the compositor's rendering and scheduling; T2 fails only on
+`plugin-draw` and `skipped`.
 
 Options: `--hz` (default: from the log, else measured, else 59.951),
 `--threshold 0.95`, `--window-ms 1000`, `--delta-tol 0.10`,
@@ -418,8 +435,9 @@ python3 -I presented.py "$H/xdg/state/omaspaces/timing.log" --max-p95-ms 20.7 --
 `--selftest` builds a synthetic 3-output log (one output skipping the first
 vblank after each key, a 50 ms double press, logged and inferred segments,
 ms-rounded key times, junk lines) and checks every number against the known
-answer. Checked on real plugin logs: the integration run's 20 Alt+Up cycles on
-3 outputs (see `native/docs/status.md`).
+answer, and the long-interval causes on hand-made renders (one per cause).
+Checked on real plugin logs: the integration run's 20 Alt+Up cycles on 3
+outputs (see `native/docs/status.md`).
 
 ## framediff.py
 

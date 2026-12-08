@@ -8,7 +8,8 @@
 # Checks per backdrop_blur value b:
 #   blur<b>-cpu        the plugin's draw CPU per monitor-frame (timing log "draw" cpu_us, wall time
 #                      of its draw) p50 <= 0.5 ms and p99 <= 1.5 ms (PASS/FAIL)
-#   blur<b>-intervals  presented intervals over 1.5 refreshes inside the animations (RELATIVE)
+#   blur<b>-intervals  presented intervals over 1.5 refreshes inside the animations, with the
+#                      causes presented.py reads in the timing log (RELATIVE)
 #   blur<b>-mosaic     share of the mosaic's presented intervals at 1 refresh, against 99.5 %
 #                      (RELATIVE)
 #   blur<b>-render     summed render time (begin -> post) of the 3 outputs per refresh, p99 against
@@ -129,8 +130,13 @@ for b in ("1", "2"):
         rep = json.loads(js)
         over = {m: o["over_1_5_periods_in_animation"] for m, o in rep["outputs"].items()}
         hist = "; ".join(f"mon {m}: " + ", ".join(f"{k}x {v}" for k, v in o["intervals_in_animation"].items()) for m, o in sorted(rep["outputs"].items()))
+        causes = {}  # presented.py's reading of each long interval (slow-render, skipped, ...)
+        for o in rep["outputs"].values():
+            for k, v in o.get("over_1_5_causes", {}).items():
+                causes[k] = causes.get(k, 0) + v
+        cz = (" (" + ", ".join(f"{k} {v}" for k, v in sorted(causes.items())) + ")") if causes else ""
         print(f"blur{b}-intervals 2 intervals inside the open/close animations: {hist}; over 1.5 refreshes: "
-              + ", ".join(f"mon {m}: {v}" for m, v in sorted(over.items())) + " (want 0)")
+              + ", ".join(f"mon {m}: {v}" for m, v in sorted(over.items())) + cz + " (want 0)")
         summ[b] = sum(over.values())
     except ValueError:
         print(f"blur{b}-intervals 1 presented.py gave no report")
