@@ -9,6 +9,7 @@
 #include "live.hpp"
 #include "input.hpp"
 #include "hooks.hpp"
+#include "reorder.hpp"
 
 OMASPACES_NS {
     enum class EState : uint8_t {
@@ -110,6 +111,7 @@ OMASPACES_NS {
         CAssets                                   assets;
         SLiveState                                live;
         SInputState                               input;
+        SReorder                                  reorder; // M3a (reorder.hpp)
         SDiag                                     diag;
         SHooks                                    hooks;
 

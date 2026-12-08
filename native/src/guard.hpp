@@ -67,6 +67,12 @@ OMASPACES_NS {
     // Appends text to stateDir()/name (creating the folder). False if refused or failed.
     bool appendStateFile(const char* name, std::string_view text) noexcept;
 
+    // Replaces a user file the plugin may rewrite (only workspace-backgrounds.json, on a reorder,
+    // §9.6) atomically: a temporary file in the same folder, renamed over the original (a
+    // symlink's target, not the link), the original's mode kept. Refused outside HARNESS_DIR when
+    // that is set, so a test never writes the user's real file. False (err set) if refused or failed.
+    bool replaceUserFile(const std::string& path, std::string_view text, std::string& err) noexcept;
+
     // ---------------------------------------------------------------- debug_timing log
 
     // The buffer to append to, or null when debug_timing is 0. Main thread only.

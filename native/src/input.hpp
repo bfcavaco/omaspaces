@@ -51,6 +51,7 @@ OMASPACES_NS {
         std::optional<SSelection> tile;            // the tile under it then
         bool                      overTop = false; // over a layer-2/3 surface (bar, dock, notifications)
         bool                      dragged = false; // went further than space(8) (Manhattan, as QML)
+        bool                      refused = false; // went that far on a tile reorder refuses (a guest, a merged id): still a click (§9.6)
     };
 
     struct SInputState {

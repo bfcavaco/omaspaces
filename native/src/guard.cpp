@@ -1,6 +1,7 @@
 #include "guard.hpp"
 #include "state.hpp"
 
+#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -137,6 +138,53 @@ OMASPACES_NS {
             ::close(fd);
             return ok;
         } catch (...) { return false; }
+    }
+
+    bool replaceUserFile(const std::string& path, std::string_view text, std::string& err) noexcept {
+        try {
+            // The file itself, not a symlink to it: a rename over a link would replace the link.
+            std::error_code ec;
+            std::filesystem::path real = std::filesystem::path(path);
+            if (std::filesystem::is_symlink(real, ec))
+                real = std::filesystem::canonical(real, ec);
+            if (ec || real.empty() || !real.is_absolute()) {
+                err = "cannot resolve " + path;
+                return false;
+            }
+            if (const char* hdir = getenv("HARNESS_DIR"); hdir && *hdir && !inside(real, hdir)) {
+                err = "refusing to write " + real.string() + " outside HARNESS_DIR";
+                logOnce("write-refused-user", err);
+                return false;
+            }
+            struct stat st{};
+            const bool  had  = ::stat(real.c_str(), &st) == 0;
+            const auto  tmp  = real.string() + std::format(".omaspaces-{}.tmp", ::getpid());
+            const int   fd   = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, had ? (st.st_mode & 07777) : 0644);
+            if (fd < 0) {
+                err = std::format("cannot create {}: {}", tmp, strerror(errno));
+                return false;
+            }
+            bool ok = writeAll(fd, text);
+            if (ok && had)
+                (void)::fchmod(fd, st.st_mode & 07777); // the umask must not narrow it
+            // No fsync: it cost 8.8 ms on the compositor's thread in the harness (a missed frame
+            // at every commit). A rename over an existing file makes ext4 (auto_da_alloc) and btrfs
+            // write the new data out before the rename is committed, so after a crash the file is
+            // the old text or the new one, never empty.
+            ok = ::close(fd) == 0 && ok;
+            if (!ok || ::rename(tmp.c_str(), real.c_str()) != 0) {
+                err = std::format("cannot write {}: {}", real.string(), strerror(errno));
+                ::unlink(tmp.c_str());
+                return false;
+            }
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        } catch (...) {
+            err = "unknown error";
+            return false;
+        }
     }
 
     std::string* timingBuffer() noexcept {

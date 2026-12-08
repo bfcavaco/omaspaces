@@ -46,6 +46,7 @@ OMASPACES_NS {
         addInt(h, o.renderMarginMs, "plugin:omaspaces:render_margin_ms", "Render margin of the presentation prediction; -1 = from render times", -1, -1, 50);
         addString(h, o.damage, "plugin:omaspaces:damage", "full (M1) or commit (M2)", "full");
         addInt(h, o.debugTiming, "plugin:omaspaces:debug_timing", "Write the timing log (tests)", 0, 0, 1);
+        addInt(h, o.debugReorderFailStep, "plugin:omaspaces:debug_reorder_fail_step", "Tests: the Nth rename of each reorder fails (0 = never)", 0, 0, 64);
     }
 
     std::optional<int64_t> hyprInt(const std::string& name) {

@@ -224,7 +224,15 @@ Known M1 differences from QML. These are not bugs (design §8.5, `status.md`):
 - after a switch, a cover hides the shell's wallpaper slide for about 330 ms;
 - a workspace switch by a bind while the overview is open moves the selection to
   the new active tile, where QML keeps the selected workspace;
-- reorder, remove and drag are QML-only until M3: use Alt+Shift+Up.
+- reorder, remove and drag are QML-only until M3: use Alt+Shift+Up. Builds with
+  M3a (design §9.6) drag and Shift+arrow natively; remove stays QML's until M3b.
+  The native one refuses to move Omarchy's merged workspaces; QML does not, so
+  while a monitor is unplugged, do not reorder its merged workspaces in QML
+  (Omarchy would send the wrong content back to it). Keys during a drag differ
+  from QML on purpose but need your OK (design §8.5 D12): Escape cancels the
+  drag and keeps the overview open (QML closes, and the move still lands at the
+  release), Return is swallowed (QML switches and moves). Try both, and say
+  which you want.
 
 ## 5. Measure T1 and T8 on real page flips **[OK]**
 

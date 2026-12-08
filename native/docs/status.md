@@ -320,8 +320,8 @@ the Omasense cards as a bottom layer with an animated blur rule, wobble on) and
 reported: (1) the active tile keeps its zoom when navigating, and navigation
 zooms lost smoothness; (2) the tiles' pictures got a bit pixelated; (3) tiles
 cannot be reordered by dragging; (4) the zoom into a tile at a commit looks
-like it lost frames. Round A addresses (1), (2) and (4); (3) is M3 (design
-§9.6, D13). Not yet confirmed live.
+like it lost frames. Round A addresses (1), (2) and (4); (3) is M3a (design
+§9.6), merged after Round A (below). Not yet confirmed live.
 
 What changed and why:
 
@@ -417,6 +417,151 @@ nested Hyprland on the host (`aca-t<n>-<pid>`). Counts and the comparison with
   commit-upload case with a cold texture (T10's mid-commit target was in the
   LRU again: "none"); point (2)'s thumbnails (M2) and point (3)'s drag (M3).
 
+## Reorder, M3a (branch `worktree-wf_4c6c9302-cf4-3`, build `67cd90d1e500`)
+
+Drag-to-reorder and Shift+arrows in the native overview (design §9.6), committed
+by renumbering workspaces with `Config::Actions::changeWorkspaceID`. Delete stays
+QML's (M3b). Not yet run live. Merged into main after Round A (see "M3a merged
+with Round A" below).
+
+Decisions taken for the user (design §8.5 D12-D15): QML's visuals and
+semantics; renumbering instead of window moves; Escape during a drag cancels
+the drag only and the overview stays open; Alt+Up during a drag closes without
+a reorder; every other key during a drag is swallowed; guests and Omarchy's
+merged ids are neither movable nor passable, and their press stays a click;
+a drop over a gap or off the board keeps the last target (QML); the plugin
+rewrites `workspace-backgrounds.json` (atomic, unknown fields kept). D12 (the
+keys during a drag) differs from QML and waits for the user's OK.
+
+Fixes after the review of `4ea1651` (build `67cd90d1e500`, design §9.6):
+
+- The renumbered active tile no longer brightens at the renames: the texture
+  that replaces the live layer was drawn at α 1 instead of the live path's
+  0.9 (a 10 % step on every reorder that renumbered the active workspace). A
+  big tile's texture now follows 1 − 0.1·(1 − e), which also makes M1's
+  switch-close continuous. The dump's `drawn` lines carry `wall_a`.
+- A tile pressed and dragged while the previous move settles (within 200 ms
+  of a drop or a Shift+arrow) is picked up, as in QML; before, the whole
+  gesture was lost (no lift, and the release was not even a click). The
+  tiles keep their glides and the previously moved tile its scale's way back.
+- A close while the tiles glide (the double Escape: cancel, then close; or a
+  close right after a drop) lets them glide on during CLOSING instead of
+  snapping them home on its first frame (about 110 px in the review's
+  capture). A drag or a queued commit at a close is dropped and glides home.
+- A held Shift+arrow moves the tile again after each settle (QML gets Qt's
+  auto-repeat); before, it moved once.
+- Not changed: a move that turns an extra tile into a placeholder still
+  shrinks the board in one step after the commit (as QML; design §9.6, known
+  effects), and D12.
+
+T11 (`test/t11_reorder.sh`, 34 checks) on `67cd90d1e500`: 34 pass, drag-frames
+against the second before (other agents shared the GPU; two earlier runs that
+overlapped this round's T6 and T7 gave it RELATIVE, with slow frames spread evenly
+and none next to the commit). Interleaved with it, the same T11 on
+`a5f2ce8a5ef6` fails exactly the four new checks: drag-active-pixels (1.13 %
+of the active tile's pixels changed at the renames, +0.24 levels on average;
+0.01 % and −0.002 with the fix), drag-in-settle, close-in-settle and
+shift-repeat; its drag-frames was RELATIVE with the same worst intervals over
+the drop (33.0-34.1 ms against 32.8-33.2 ms). `8e5ff2a14a37`, the same
+sources but for the superseded tile's index remap at a commit, passed all 34
+too. The earlier 28 checks on `a5f2ce8a5ef6`: 27 pass, 1 relative.
+
+- A click and a press-release 8 px apart still switch; no drag starts.
+- Mid-drag, the dragged tile is drawn last at 0.92 of a tile, centred under
+  the pointer; 11 and 12 are drawn one place to the right; the selection is 13;
+  the cursor is the closed hand.
+- The drop of 13 onto 11's place: 13's windows on 11, 11's on 12, 12's on 13,
+  every window's position and size unchanged (a custom split included), the
+  focus unchanged, the overview OPEN, no button left taken. Socket2 carried
+  exactly 4 `changeworkspaceid` events (11→20, 13→11, 12→13, 20→12) and no
+  window, focus or workspace event; a Lua counter saw no
+  `window.move_to_workspace`, `workspace.created` or `workspace.removed`.
+- The instance's `workspace-backgrounds.json` is re-keyed with `desktop`
+  updated, other entries unchanged, still valid JSON.
+- The renumbered active tile shows the live wallpaper layer before the renames
+  and the texture after them; a close right after a commit that renumbered the
+  active workspace is held for the cover (950 ms here).
+- A framecap of NESTED-1 over the drop (clients frozen, 40 frames, 13 or more
+  on each side of the renames): no one-frame flip or ghost, and the picture
+  settles.
+- The commit takes 0.25-0.4 ms on the compositor's thread (the JSON 0.2-0.3 ms,
+  3-4 renames 27-58 µs). With an fsync the JSON write alone took 8.8 ms and a
+  frame was lost on two outputs, so the write has no fsync (design §9.6).
+- Frame intervals of the 3 outputs from 0.3 s before the drop to 1 s after:
+  RELATIVE. Other agents shared the GPU (load average 5-7) and frames over
+  1.5 refreshes were spread evenly before and after the commit; none was next
+  to it. Judge it again in an exclusive run.
+- Escape mid-drag: no event, the tiles glide back, OPEN, the release swallowed.
+  Shift+Left and Return mid-drag: swallowed.
+- Shift+Right swaps 11 and 12 (3 events, windows and sizes kept); Shift+Down
+  with no place below does nothing.
+- The guest 27 cannot be picked up and is never a target; with 13 in the
+  instance's merged records, 13 cannot be picked up and 14 cannot pass it.
+- `debug_reorder_fail_step = 2`: the second rename fails, the first is rolled
+  back; windows, workspaces and the JSON bytes as before, `failures=1`.
+- Alt+Up, NESTED-1 removed and an unload, each mid-drag: no event, no crash,
+  no button left taken, nothing of ours left registered after the unload; a
+  reload then switches by click.
+- (`67cd90d1e500`) The active tile's pixels at place 1 are the same in the
+  frames before and after the renames (framecap). One gesture that drops a
+  tile and 100 ms later drags another: both commit, the second picked up with
+  the glides carried, every window where the two moves put it. Escape then
+  Escape 70 ms later: SETTLE still 50 ms into CLOSING, the glide ends 130 ms
+  into the close, no abort, no event. Shift+Right held 1.5 s: 4 shifts, each
+  committed, the selection on index 4.
+
+Regressions on `67cd90d1e500`: smoke.sh PASS; T4 --quick 42 of 42; T6 --quick
+23 of 23; T7 --quick 32 of 32; review_regress.sh 11 of 11 (RR-01: 48 source
+draws). smoke.sh and T4, T6, T7 the same on `8e5ff2a14a37`.
+
+Regressions on `a5f2ce8a5ef6` (other agents' instances running at the same
+time): T4 --quick 42 of 42; T6 --quick 23 of 23;
+T7 --quick 32 of 32; smoke.sh 12 of 12; review_regress.sh 11 of 11 in two of four runs. The
+other two missed only RR-01's "the source keeps drawing" (29 and 15 draws in
+its second, want 30) under contention; in interleaved runs with the baseline
+`57f6883e9865` both builds drew 31-33 and passed (RR-01 drags no tile).
+
+Open for M3a:
+
+- D12 needs the user's OK (design §8.5): Escape mid-drag cancels the drag and
+  keeps the overview open, Return mid-drag is swallowed; QML closes (Escape)
+  or switches (Return), and lands the move at the release.
+
+- The Quickshell model probe of the O17 review (a nested Quickshell reading
+  Hyprland.workspaces and toplevels) is not part of T11 yet; the review's own
+  run showed the shell following the renames.
+- bfcavaco.background still slides on the new id, even for the same image;
+  the texture cover hides it only inside the overview (design §9.6 step 7).
+- Omarchy's workspace-modes and per-id layouts do not follow a renumber
+  (harmless while none are saved).
+
+## M3a merged with Round A (build `66096ea5d270`, salted test build)
+
+The reorder branch (`4ea1651`, `b13d9ce`) merged into main after Round A. What
+the merge had to reconcile, beyond the text:
+
+- **planFrame.** Round A's model stays (draw order by index, the zoomed
+  selection above, the big tile only while OPENING and CLOSING, per-tile zoom);
+  M3a's `applyToPlan` runs after it as before. The big tile's texture alpha is
+  M3a's `1 - 0.1·(1 - e)`, which agrees with Round A's `liveWallDim` (0.1 at the
+  tile's size, 0 full screen): a commit target that shows a texture no longer
+  steps from 0.9 to 1 at the first CLOSING frame (design §8.5, "Known").
+- **The commit's id-keyed state (runCommit step 3).** `selPrev` is gone; the
+  per-tile zoom timelines (`tileZoom`, keyed by monitor and id) follow their
+  tiles through the renames, then `reconcileZoom` runs (the active tile may
+  carry another id). T11's timing log shows the selected tile at zoom 1.09 on
+  both sides of a Shift+arrow rename (old id, then new id), no restart. The
+  full-size wallpaper LRU is keyed by file and size; its ids, which only label
+  it, are relabelled (textures, decoded pixels, pending requests).
+- **Draw dump.** `drawn` lines carry both `wall_a` (M3a) and `z` (Round A).
+- **Decisions.** M3a's were D11-D14 on its branch; on main they are D12
+  (Escape during a drag, awaiting the user's OK), D13 (guests and merged ids),
+  D14 (Delete stays QML's) and D15 (renumbering). Round A's old D13 (no reorder
+  until M3) is gone; its known items are listed unnumbered.
+- **Tests.** `accept.sh` runs T1 ... T8, T10, T9, T11. On `66096ea5d270`
+  (quick): smoke PASS; T11 34/0; T4 42/0; T5 19/0 (1 relative); T6 23/0;
+  T7 36/0; T10 26/0 (1 relative); review_regress 11/0.
+
 ## Open questions O1-O26 (design §14)
 
 Must-pass questions are marked (must). "Measured on `fcead38d6c1d`" marks
@@ -441,7 +586,7 @@ evidence that was not taken again on this build.
 | O14 (must, M1) | **pass** | T9: 20 successive ids were loaded, opened, closed and replaced, at a median of 608 kB per reload (limit 1 MB). The same id reloads with a fresh state. After the last unload there is no stale handler, grab or owned key; threads are back to the baseline and fds below it |
 | O15 | **pass** | Committing a workspace that does not exist yet lands it on the tile's monitor (keyboard and click). With a rule binding it to another monitor, it is created there, as Hyprland's dispatcher and QML do; that monitor then shows the cover of the new workspace (polish later). Measured on `fcead38d6c1d` |
 | O16 | not tested | Fallback, if needed: grow the box by 3 px |
-| O17 | not tested | M3 |
+| O17 | **answered** | M3a, T11 on `a5f2ce8a5ef6`: a reorder by `changeWorkspaceID` gives Socket2 only `changeworkspaceid` events (2 per temporary id), no window, focus or workspace event, and none of Hyprland's Lua `window.move_to_workspace`, `workspace.created`, `workspace.removed`. Quickshell 0.3.2 follows the event itself (the review's runtime probe). Window moves are not needed |
 | O18 | not tested | The harness and `load.sh` set options after the load |
 | O19 (must) | **pass** | 0 nested pre-blurs in 76,397 draws on `57f6883e9865` (T1-T8 and RV), and the state's `nestedPreBlurs` stays 0 (T5). The desktop pre-blur is intact after the close (T5: 0 px against the desktop). On the foundation build, a control build without the nested scope queued 238 nested pre-blurs in 121 of 194 frames and left a blurred overview behind the translucent foot |
 | O20 (must) | **pass** | Only unbound presses reach the overview, and every bind shape keeps running while open: T6's stand-ins, Escape's non-consuming bind and a pass-through switch. No key reaches the focused client while open and none stays held (T6). Releases stay balanced: T7's 1000-step fuzz leaves no key held and no release without a press. The smoke test's binds fire while open too |

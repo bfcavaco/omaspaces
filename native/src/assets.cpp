@@ -729,6 +729,42 @@ OMASPACES_NS {
         m_fullJobs.erase(id);
     }
 
+    void CAssets::remapWorkspaces(const std::vector<std::pair<WsNum, WsNum>>& mapping) {
+        if (!mapping.empty()) {
+            std::unordered_map<WsNum, int> next;
+            for (const auto& [id, pi] : m_wsPath) {
+                WsNum to = id;
+                for (const auto& [a, b] : mapping)
+                    if (a == id)
+                        to = b;
+                next[to] = pi;
+            }
+            m_wsPath = std::move(next);
+            // The full-size LRU is keyed by file and size; its ids only label it (dump, logs).
+            const auto relabel = [&](WsNum& id) {
+                for (const auto& [a, b] : mapping)
+                    if (id == a) {
+                        id = b;
+                        break;
+                    }
+            };
+            for (auto& [mon, lru] : m_full)
+                for (auto& f : lru)
+                    relabel(f.id);
+            for (auto& [mon, px] : m_fullPix)
+                for (auto& f : px)
+                    relabel(f.id);
+            for (auto& [mon, w] : m_fullWanted)
+                relabel(w.id);
+        }
+        {
+            std::lock_guard lk(m_mutex);
+            m_pinnedSeq = m_seq; // every request made so far
+        }
+        request("reorder");
+        tlog("assets", "remap pairs={} pinned={}", mapping.size(), m_pinnedSeq);
+    }
+
     void CAssets::apply(SResult& r) {
         for (const auto& e : r.errors)
             logOnce(e.c_str(), e);
@@ -760,6 +796,17 @@ OMASPACES_NS {
             m_shadow = g_pHyprRenderer->createTexture(r.shadow);
             cairo_surface_destroy(r.shadow);
             r.shadow = nullptr;
+        }
+        if (r.seq <= m_pinnedSeq) {
+            // Requested before a reorder rewrote workspace-backgrounds.json: its ids may be the old
+            // ones. Each workspace keeps the file it has now; a new read follows.
+            std::unordered_map<WsNum, int> ws;
+            for (const auto& [id, pi] : m_wsPath)
+                if (pi >= 0 && pi < static_cast<int>(m_paths.size()))
+                    if (const auto it = std::ranges::find(r.paths, m_paths[pi]); it != r.paths.end())
+                        ws[id] = static_cast<int>(it - r.paths.begin());
+            r.wsPath   = std::move(ws);
+            m_deferred = "reorder";
         }
         m_textures    = std::move(next);
         m_paths       = std::move(r.paths);

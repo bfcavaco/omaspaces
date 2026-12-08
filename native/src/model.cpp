@@ -1,5 +1,6 @@
 #include "model.hpp"
 #include "state.hpp"
+#include "reorder.hpp"
 
 OMASPACES_NS {
     namespace {
@@ -73,8 +74,9 @@ OMASPACES_NS {
     // Service.qml workspaceIdsFor(), with one change (D9): an existing workspace is a tile only on
     // the board of the monitor it lives on.
     void buildBoard(const PHLMONITOR& mon, SBoard& out) {
-        out.n      = 0;
-        out.active = -1;
+        out.n        = 0;
+        out.active   = -1;
+        out.blockEnd = 0;
 
         struct SWs {
             WsNum                  id   = 0;
@@ -137,7 +139,8 @@ OMASPACES_NS {
         }
         for (int i = ni; i < out.n; ++i) // drop stale references beyond the new count
             out.tiles[i].ws.reset();
-        out.n = ni;
+        out.n        = ni;
+        out.blockEnd = guestStart;
     }
 
     void planFrame(const PHLMONITOR& mon, SMonFrame& f, Time::steady_tp t) {
@@ -214,7 +217,10 @@ OMASPACES_NS {
                 tp.radius      = R * (1 - eBig) * static_cast<float>(z);
                 tp.shadowA     = 0.45F * decor;
                 tp.frameA      = tp.active ? decor : 0;
-                tp.wallA       = 1;
+                // The texture as the live path draws it (liveWallDim): 0.9 at the tile's size, 1
+                // full screen. A big tile that shows the texture (a switch, or the active tile
+                // after a reorder renumbered it, §9.6) keeps the brightness of the frame before.
+                tp.wallA       = 1 - 0.1F * (1 - eBig);
                 tp.z           = static_cast<float>(z);
                 // Its layers' live blur fades in with e (render.cpp): none in its slot, where
                 // every tile draws them without it, all of it at full screen, the desktop's own
@@ -270,6 +276,7 @@ OMASPACES_NS {
                 push(i);
         push(zoomIdx);
         push(bigIdx);
+        reorder::applyToPlan(mon, f, t); // a move under way (M3a): offsets, the moving tile on top
         p.empty = p.order.empty();
     }
 

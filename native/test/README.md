@@ -9,9 +9,10 @@ screenshots go to `~/.cache/`, never into the repository.
 | Path | What |
 |---|---|
 | `smoke.sh PLUGIN.so` | the per-build smoke test (design §11.4); `load.sh` runs it before the first live load of a new build id |
-| `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2): T1 ... T10, one after another |
+| `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2) and the tests added since: T1 ... T8, T10, T9, then T11 (M3a), one after another |
 | `t1_latency.sh` ... `t8_perf.sh`, `t10_smooth_live.sh` | the acceptance tests T1 ... T8 and T10, each `PLUGIN.so [--quick\|--full]` |
 | `t9_load.sh [--fake] [--real] [--symgate]` | T9: build, load and recovery of the current tree (`load.sh`, `unload.sh`, `symgate.sh`) |
+| `t11_reorder.sh PLUGIN.so [--quick\|--full]` | T11: reorder (M3a, design §9.6): drag and Shift+arrows, the renumbering, its aborts |
 | `review_regress.sh PLUGIN.so` | the hardening review's findings that the harness can show (LT-01, LT-03, RR-01, RR-02, RR-03, RR-04, IN-01, IN-02, IN-06) and gap c of M1; one live-light instance, about 40 s |
 | `lib/acc.sh` | the code T1 ... T8 share (instance, scene, load, checks, report) |
 | `harness/` | the nested Hyprland harness and its scenes |
@@ -22,13 +23,13 @@ screenshots go to `~/.cache/`, never into the repository.
 
 ```sh
 so=$(native/build.sh)                              # prints the build's path
-native/test/accept.sh "$so" --quick                # all of T1 ... T9, the short counts
+native/test/accept.sh "$so" --quick                # all of T1 ... T9 and T11, the short counts
 native/test/accept.sh "$so" --full                 # the counts of §11.2
 native/test/accept.sh "$so" --only T4,T7           # some of them
 native/test/t5_handover.sh "$so" --quick           # one test on its own
 ```
 
-Each of T1 ... T8 starts its own fresh 3-output instance,
+Each of T1 ... T8 and T11 starts its own fresh 3-output instance,
 `<prefix>-t<n>-<pid>` (prefix `ACC_PREFIX`, default `tests`), loads the build
 with `debug_timing = 1`, runs, analyses, and stops the instance (also when it is
 interrupted: an EXIT trap stops it, and a test fails if a process of its
@@ -102,6 +103,7 @@ are stopped); remove old ones by hand.
 | T8 `t8_perf.sh` | R6 | live + foot windows: 3 per workspace on 11-17, 21-27, 31-37 | backdrop_blur 1 and 2: the plugin's draw CPU (judged), intervals, mosaic pacing, summed render time, GPU (RELATIVE) | 5 cycles + 4 s / 20 cycles + 10 s |
 | T10 `t10_smooth_live.sh` | R1, Round A | live-light, Omasense stand-ins redrawing every frame (blurred) | open, single arrows, key repeat, a close with a switch (settled and fast), an arrow 150/200/250 ms into the open, a switch while open (framecap): intervals over 1.5 refreshes, Mesa driver-thread and main-thread CPU per presented output frame (`/proc`), key wait, the selection zoom's first-frame progress and frames to settle, per-tile zoom continuity, QML z order, the wait from the commit key to the first CLOSING frame (its e reported: the curve at the frame's predicted time), the target's full-size wallpaper in time, the origin's overlap with the zooming tile (the arrow's own first frame and the frames after it apart; judged only when the arrow came on time), the old origin still after the switch, the CLOSING intervals on their own, the full-size upload of a commit 120 ms after its select (reported); timing and CPU checks RELATIVE on a host seen contended (sampled every 0.25 s); a gate only on an idle host (load it cannot see, such as the GPU, slows every state alike), so accept.sh runs it up to three times and the first passing run counts | one pass / three passes |
 | T9 `t9_load.sh` | §11.2 T9 | fake worlds; instance `scripts` | every branch of `load.sh` and `unload.sh` (the crash-loop guard's verdicts: our build, another plugin, Hyprland only, once and twice), real loads and unloads in a nested instance, 20 successive ids, each build's own unload counts (nothing left registered), `symgate.sh` | fake + symgate / all |
+| T11 `t11_reorder.sh` | §9.6 (M3a) | m1 + foot windows on 13 (a custom split) and 14, a guest 27 on NESTED-1, a Lua event counter, s2log | a click and a sub-threshold move still switch; a drag (preview at the pointer, the others one place over), its commit (the windows, their sizes, the focus kept; exactly the expected `changeworkspaceid` events and no other; the instance's `workspace-backgrounds.json` re-keyed), frame intervals on 3 outputs and a framecap over the drop (no one-frame flip, and the renumbered active tile's pixels unchanged at the renames); Escape and other keys mid-drag; Shift+arrows, held too; guests and merged ids refused; a failed rename rolled back; Alt+Up, an output removed and an unload mid-drag; a drag picked up while the previous move settles; a close while the tiles glide (no jump, no abort) | the same checks |
 
 Each script's header lists its checks and evidence files in detail.
 
