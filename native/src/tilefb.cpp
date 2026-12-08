@@ -83,11 +83,12 @@ OMASPACES_NS {
                 std::erase_if(S().tracks, [](const auto& kv) { return kv.second.dead; });
             }
 
+            // D16: only with hide_no_screen_share (the user's choice: shown by default).
             bool noShare(const PHLWINDOW& w) {
-                return w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault();
+                return g->opt.hideNoShare.get() != 0 && w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault();
             }
             bool noShare(const PHLLS& ls) {
-                return ls && ls->m_ruleApplicator && ls->m_ruleApplicator->noScreenShare().valueOrDefault();
+                return g->opt.hideNoShare.get() != 0 && ls && ls->m_ruleApplicator && ls->m_ruleApplicator->noScreenShare().valueOrDefault();
             }
 
             // Windows with a running animation (position, size, alpha, dim, border colour and

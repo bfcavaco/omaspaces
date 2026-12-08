@@ -396,8 +396,8 @@ for i, (ts, d) in enumerate(sels):
     mon, ws = d["mon"], int(d["ws"])
     tnext = sels[i + 1][0] if i + 1 < len(sels) else ts + 10**9
     seq = [(int(dd["t"]), dd) for t, dd in mdraws.get(mon, []) if ts < t < tnext and dd.get("sel", str(ws)) == str(ws) and "t" in dd]
-    if not seq or geo.get(mon, {}).get("active") == ws:
-        continue  # the active tile is never zoomed
+    if not seq:
+        continue  # D18: the active tile zooms too once the selection has moved (always so in nav)
     zs = []
     for tp, dd in seq:
         if has_zs:

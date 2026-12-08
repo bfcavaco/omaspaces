@@ -84,6 +84,9 @@ OMASPACES_NS {
         // Missing = 1. Cleared at each open.
         std::map<std::pair<MONITORID, WsNum>, SAnim> tileZoom;
         SSelection                                sel;
+        // The selection moved since this open (D18): from then on the active tile zooms when
+        // selected, as the others do. At the open the selection is the active tile, at 1.
+        bool                                      navigated = false;
         std::map<MONITORID, WsNum>                big;      // origin (opening) or target (closing) per monitor
         std::set<MONITORID>                       switched; // monitors a commit switched (texture instead of live wallpaper)
         std::optional<Time::steady_tp>            coverUntil;

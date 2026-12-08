@@ -198,7 +198,8 @@ OMASPACES_NS {
             }
         }
 
-        // The windows and layer surfaces of a noScreenShare rule never show in a tile, on any
+        // With hide_no_screen_share 1 (D16; off by default, the user's choice), the windows and
+        // layer surfaces of a noScreenShare rule never show in a tile, on any
         // path (design M2 §7, D16): a monitor screencopy copies the presented frame, tiles
         // included. Their surfaces are dropped from the pass (DISCARD) and a black box stands in
         // at alpha a, as Hyprland's own monitor share does for a visible one
@@ -210,6 +211,8 @@ OMASPACES_NS {
         constexpr float kNssShowE = 0.999F;
 
         int hideNoShare(Render::CRenderContext& ctx, const PHLMONITOR& mon, size_t from, const PHLMONITOR& WM, const Vector2D& origin, float s, float a, bool discard) {
+            if (g->opt.hideNoShare.get() == 0)
+                return 0; // D16: the user chose to see them (hide_no_screen_share 0, the default)
             auto&                  els = currentPassOf(ctx).*passElementsMember(SPassElementsTag{});
             std::vector<PHLWINDOW> hidden;
             std::vector<PHLLS>     hiddenLs;

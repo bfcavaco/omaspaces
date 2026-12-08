@@ -51,6 +51,7 @@ OMASPACES_NS {
         addInt(h, o.tilePicturesHz, "plugin:omaspaces:tile_pictures_hz", "Renders per second of a busy tile that is not selected (0 = every frame)", 30, 0, 240);
         addInt(h, o.tilePicturesCap, "plugin:omaspaces:tile_pictures_cap", "Pictures kept per monitor beyond the visible tiles", 12, 0, 64);
         addInt(h, o.tilePicturesKeepMs, "plugin:omaspaces:tile_pictures_keep_ms", "Pictures kept this long after a close (ms)", 30000, 0, 600000);
+        addInt(h, o.hideNoShare, "plugin:omaspaces:hide_no_screen_share", "Black boxes for no_screen_share windows and layers in the tiles (D16; 0 = shown)", 0, 0, 1);
         addFloat(h, o.debugHoldE, "plugin:omaspaces:debug_hold_e", "Tests: draw OPEN at this zoom e (-1 off)", -1.F);
         addInt(h, o.debugGpu, "plugin:omaspaces:debug_gpu", "Tests: glFinish-timed monitor pass in the timing log", 0, 0, 1);
         addInt(h, o.debugTiming, "plugin:omaspaces:debug_timing", "Write the timing log (tests)", 0, 0, 1);

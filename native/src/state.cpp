@@ -133,7 +133,9 @@ OMASPACES_NS {
         // a chosen tile (Service.qml:815), so no tile keeps its zoom while CLOSING; isOrigin is
         // the big tile while OPENING (model.cpp).
         float zoomTarget(MONITORID mon, WsNum ws) {
-            if (!g->sel.shown || g->sel.monitor != mon || g->sel.workspace != ws || isActiveTile(mon, ws))
+            // D18 (the user's choice, unlike QML): the active tile zooms too once the selection
+            // has moved since the open; before that it is the open's own selection, at 1.
+            if (!g->sel.shown || g->sel.monitor != mon || g->sel.workspace != ws || (!g->navigated && isActiveTile(mon, ws)))
                 return 1.F;
             if (g->state == EState::CLOSING)
                 return 1.F;
@@ -307,6 +309,7 @@ OMASPACES_NS {
                     // The selection is the active tile, which is drawn at 1: no tile is zoomed,
                     // so a switch while open starts every tile from the zoom it shows.
                     g->sel    = focusedActive();
+                    g->navigated = false;
                     g->tileZoom.clear();
                     g->zoom   = SAnim{.from = 1, .to = 0, .durMs = openMs(), .start = t0, .kind = ECurve::BEZIER, .bez = &g->openCurve};
                     g->others = SAnim::constant(1);
@@ -443,6 +446,8 @@ OMASPACES_NS {
                 g->zoom.retarget(0, tt, kOpenTailMs, ECurve::BEZIER, &g->openCurve);
         }
         const MONITORID old = g->sel.monitor;
+        if (!sameTile)
+            g->navigated = true;
         g->sel              = s;
         reconcileZoom(t); // the old one shrinks back from where it is, the new one zooms in
         if (old != s.monitor)
@@ -464,7 +469,12 @@ OMASPACES_NS {
         if (!s || s->monitor != mon->m_id || s->workspace != *id)
             return; // not a tile of that monitor's board
         tlog("follow", "mon={} ws={} from_mon={} from_ws={}", s->monitor, s->workspace, g->sel.monitor, g->sel.workspace);
+        // A switch from outside is not navigation (D18): the new active tile zooms only if the
+        // user had already moved the selection in this open.
+        const bool navigated = g->navigated;
         select(*s, Time::steadyNow());
+        g->navigated = navigated;
+        reconcileZoom(Time::steadyNow());
     }
 
     void onActiveChanged(const PHLWORKSPACE& ws) {

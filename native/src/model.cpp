@@ -244,7 +244,8 @@ OMASPACES_NS {
                 tp.wallA         = 0.9F;
                 // QML's z (Service.qml:1557): the zoomed tile (highlighted, not active) above
                 // the others at 0, which keep their index order (also one shrinking back).
-                if (tp.selected && !tp.active)
+                // D18: the active tile too, once the selection has moved since the open.
+                if (tp.selected && (!tp.active || g->navigated))
                     zoomIdx = i;
             }
             tp.grey          = grey;

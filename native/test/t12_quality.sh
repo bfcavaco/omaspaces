@@ -21,7 +21,7 @@
 #                  PSNR outside the card boxes >= 35 dB)
 #   noscreenshare  grim (monitor screencopy) of the open overview: the hidden no_screen_share
 #                  window's tile (34) has <= 16 red pixels, on both paths (57f6883e9865: 32975)
-#   zoom-exact     Right then Left (the selection away and back): every tile is the same picture
+#   zoom-exact     Left, then Right and Left (the selection away and back; D18): every tile is the same picture
 #                  as before (>= 60 dB)
 #   zoom-picture   a tile zoomed to 1.09 at rest is its z = 1 picture magnified (>= 33 dB against
 #                  the z = 1 crop scaled by 1.09); the direct path's value is reported (RELATIVE)
@@ -37,6 +37,7 @@
 #                  tile's scale: about 19 levels darker)
 #   nss-zoom       a floating no_screen_share mpv on the origin 35, held at e 0.9, 0.5, 0.2: no
 #                  red (grim) where the big tile draws it (<= 50 pixels; f051985 faded its box)
+#   nss-shown      the same window at e 0.5 with hide_no_screen_share 0 (the default, D16): shown
 #   nss-layer      a no_screen_share bottom layer on NESTED-1 adds no red (grim) to NESTED-1's
 #                  tiles but 12 (<= 50 pixels), with pictures and on the direct path
 #   stale-anim     focus while OPEN, focus just before an open, a move to another workspace while
@@ -278,12 +279,14 @@ for cfg in 1 0; do
   open_ || acc_error "no OPEN (zoom)"
   sleep 1.0; acc_shot all "$zd/before$cfg.ppm"; acc_dump > "$zd/before$cfg.txt"
   key -k Left; sleep 0.8; acc_shot all "$zd/zoomed$cfg.ppm"; acc_dump > "$zd/zoomed$cfg.txt"
-  key -k Right; sleep 0.8; acc_shot all "$zd/after$cfg.ppm"
+  # D18: the active tile zooms once the selection has moved, so "after" is the zoomed state
+  # again (Left, Right, Left), not the open's state
+  key -k Right; sleep 0.8; key -k Left; sleep 0.8; acc_shot all "$zd/after$cfg.ppm"
   close_
 done
 sel=$(sed -n 's/^selection mon=[0-9]* ws=\([0-9]*\).*/\1/p' "$zd/zoomed1.txt")
-ze=$(t12 same "$zd/before1.txt" "$zd/before1.ppm" "$zd/after1.ppm")
-acc_check zoom-exact "$(awk -v v="$ze" 'BEGIN{exit !(v >= 60)}'; echo $?)" "Left then Right: the worst tile vs before ${ze} dB (want >= 60)"
+ze=$(t12 same "$zd/zoomed1.txt" "$zd/zoomed1.ppm" "$zd/after1.ppm")
+acc_check zoom-exact "$(awk -v v="$ze" 'BEGIN{exit !(v >= 60)}'; echo $?)" "Left, then Right and Left again: the worst tile vs the first Left ${ze} dB (want >= 60)"
 z1=$(t12 zoom "$zd/before1.txt" "$zd/before1.ppm" "$zd/zoomed1.txt" "$zd/zoomed1.ppm" "$sel" 2>/dev/null || echo 0)
 z0=$(t12 zoom "$zd/before0.txt" "$zd/before0.ppm" "$zd/zoomed0.txt" "$zd/zoomed0.ppm" "$sel" 2>/dev/null || echo 0)
 acc_check zoom-picture "$(awk -v v="$z1" 'BEGIN{exit !(v >= 33)}'; echo $?)" "tile $sel zoomed at rest vs its z = 1 crop magnified: pictures $z1 dB (want >= 33)"
@@ -368,6 +371,7 @@ acc_thaw
 client t12-secret2 mpv --no-config --wayland-app-id=t12-secret2 --no-audio --loop-file=inf --hwdec=no 'av://lavfi:color=c=red:s=640x480:r=30'
 [[ -n $(acc_wait_class t12-secret2 10) ]] || acc_error "t12-secret2 did not map"
 sleep 0.5; ACC_FREEZE_EXCEPT="bg1 bg2 bg3" acc_freeze
+acc_opt hide_no_screen_share 1; sleep 0.3 # D16: the boxes are opt-in; nss-zoom and nss-layer test them
 open_ || acc_error "no OPEN (nss-zoom)"; sleep 0.8
 nz=""; nzw=0
 for e in 0.9 0.5 0.2; do
@@ -376,11 +380,18 @@ for e in 0.9 0.5 0.2; do
   n=$(t12 bigwinred "$fd/nss-$e.txt" "$fd/nss-$e.ppm" 35 200 200 600 400 2>/dev/null || echo 99999); nz+="e$e:$n "
   (( n > nzw )) && nzw=$n
 done
+# nss-shown: the default (hide_no_screen_share 0) shows the window in the zooming big tile
+acc_opt hide_no_screen_share 0; acc_opt debug_hold_e 0.5; sleep 0.5
+acc_shot all "$fd/nss-shown.ppm"; acc_dump > "$fd/nss-shown.txt"
+nshown=$(t12 bigwinred "$fd/nss-shown.txt" "$fd/nss-shown.ppm" 35 200 200 600 400 2>/dev/null || echo 0)
+acc_opt hide_no_screen_share 1
 acc_opt debug_hold_e -1; sleep 0.5
 close_
 acc_thaw; client_stop t12-secret2; sleep 0.5; ACC_FREEZE_EXCEPT="bg1 bg2 bg3" acc_freeze
 acc_check nss-zoom "$([[ $nzw -le 50 ]]; echo $?)" \
   "red pixels (grim) where the zooming big tile draws a no_screen_share window: $nz(want <= 50)"
+acc_check nss-shown "$([[ $nshown -ge 5000 ]]; echo $?)" \
+  "red pixels (grim) of the same window at e 0.5 with hide_no_screen_share 0 (the default, D16): $nshown (want >= 5000)"
 # nss-layer: a red bottom layer with a no_screen_share rule on NESTED-1, open on both paths: the
 # red in NESTED-1's tiles (but 12, its mpv's red bar) against the same open without the layer
 open_ || acc_error "no OPEN (nss-layer base)"; sleep 0.8
@@ -398,7 +409,7 @@ for cfg in 1 0; do
   (( n > low )) && low=$n
   close_
 done
-acc_opt tile_pictures 1; sleep 0.3
+acc_opt tile_pictures 1; acc_opt hide_no_screen_share 0; sleep 0.3
 client_stop t12-layer; sleep 0.5
 acc_check nss-layer "$([[ $low -le $((lc + 50)) ]]; echo $?)" \
   "red pixels (grim) in NESTED-1's tiles but 12 with a no_screen_share bottom layer: without it $lc, with it $lo(want <= without + 50)"
