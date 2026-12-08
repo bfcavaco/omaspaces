@@ -12,6 +12,7 @@ screenshots go to `~/.cache/`, never into the repository.
 | `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2): T1 ... T9, one after another |
 | `t1_latency.sh` ... `t8_perf.sh` | the acceptance tests T1 ... T8, each `PLUGIN.so [--quick\|--full]` |
 | `t9_load.sh [--fake] [--real] [--symgate]` | T9: build, load and recovery of the current tree (`load.sh`, `unload.sh`, `symgate.sh`) |
+| `review_regress.sh PLUGIN.so` | the hardening review's findings that the harness can show (LT-01, LT-03, RR-01, RR-02, RR-03, RR-04, IN-01, IN-02, IN-06) and gap c of M1; one live-light instance, about 40 s |
 | `lib/acc.sh` | the code T1 ... T8 share (instance, scene, load, checks, report) |
 | `harness/` | the nested Hyprland harness and its scenes |
 | `tools/` | the test clients and analysers (`tools/README.md`) |
@@ -96,10 +97,10 @@ are stopped); remove old ones by hand.
 | T3 `t3_live.sh` | R3 | live (Chrome) + mpv, a counter, conflogs | hidden clients keep drawing while open: first commit after the key, mpv rate and drops, conflog rates, `suspended` configures, the browser's first frame and rate (RELATIVE), a pass-through switch and a window move while open; a light phase at full rate | 3 / 10 opens (+2 light) |
 | T4 `t4_double.sh` | R4 | m1, frozen | a second press at 0 ... 300 ms and triple presses: end state in time, screen equal to the reference, nothing drawn after CLOSED, e continuous | 2 / 20 runs per case |
 | T5 `t5_handover.sh` | R5, §9.4 | live-light, frozen | the last overview frame against the first plain frame (framecap), with and without a switch; the cover; no nested pre-blur; a moved workspace | 4-10 / 10-24 runs per case |
-| T6 `t6_input.sh` | R7, O8, O9, O21, O22 | live-light + bind stand-ins | stand-in binds while open, the overview's keys, no keys to clients, lone Alt, tile clicks per board, clicks that must not commit, titlebar buttons, pointer lock, grabbing popup, pointer leave, drag and drop, follow_mouse 1 and 2, screenshot, Socket2 events | first two and last tile / every tile |
+| T6 `t6_input.sh` | R7, O8, O9, O21, O22 | live-light + bind stand-ins | stand-in binds while open, the overview's keys, no keys to clients, lone Alt, tile clicks per board, clicks that must not commit, titlebar buttons, pointer lock, grabbing popup, pointer leave, a button held across the open, drag and drop, follow_mouse 0, 1 and 2, screenshot, Socket2 events | first two and last tile / every tile |
 | T7 `t7_robust.sh` | §10 | live-light + a conflog | in CLOSED, OPENING, OPEN and CLOSING: an overlay layer, a window close, a workspace destroyed, a reload, a lock, an unload, an output removed; then clean state after each; wrong option types; seeded key and pointer fuzz; Hyprland exiting while open | fuzz 250+50 / 1000+200 steps |
 | T8 `t8_perf.sh` | R6 | live + foot windows: 3 per workspace on 11-17, 21-27, 31-37 | backdrop_blur 1 and 2: the plugin's draw CPU (judged), intervals, mosaic pacing, summed render time, GPU (RELATIVE) | 5 cycles + 4 s / 20 cycles + 10 s |
-| T9 `t9_load.sh` | §11.2 T9 | fake worlds; instance `scripts` | every branch of `load.sh` and `unload.sh`, real loads and unloads in a nested instance, 20 successive ids, the crash-loop guard, `symgate.sh` | fake + symgate / all |
+| T9 `t9_load.sh` | §11.2 T9 | fake worlds; instance `scripts` | every branch of `load.sh` and `unload.sh` (the crash-loop guard's verdicts: our build, another plugin, Hyprland only, once and twice), real loads and unloads in a nested instance, 20 successive ids, each build's own unload counts (nothing left registered), `symgate.sh` | fake + symgate / all |
 
 Each script's header lists its checks and evidence files in detail.
 
@@ -162,11 +163,39 @@ Rules the tests keep, and pitfalls they work around:
 * One instance at a time per runner, named with its prefix; stop it on every
   path (`acc_done`, `acc_error` and the EXIT trap do).
 
+## Runs on build 57f6883e9865 (2026-12-08)
+
+The build of the hardening round (`docs/status.md`, "Hardening round"), one
+instance at a time. `accept.sh --quick`: 8 min 7 s, every test PASS. Counts are
+pass / fail / relative and the seconds each test took:
+
+| Test | `--quick` |
+|---|---|
+| T1 | 13 / 0 / 4, 29 s |
+| T2 | 4 / 0 / 4, 27 s |
+| T3 | 10 / 0 / 5, 36 s |
+| T4 | 42 / 0 / 0, 36 s |
+| T5 | 19 / 0 / 1, 47 s |
+| T6 | 23 / 0 / 0, 89 s |
+| T7 | 32 / 0 / 0, 171 s |
+| T8 | 3 / 0 / 8, 41 s |
+| T9 | 61 / 0 / 0, 11 s (fake, symgate) |
+
+On the same build: `smoke.sh` passes; `t9_load.sh` with all three parts, 75 of
+75 checks; `review_regress.sh`, 11 of 11 (on `fcead38d6c1d` its 9 finding
+checks and gap c all fail). Every failure of the dry runs below is fixed: T5's
+handover differs by at most 1 level and the cover by 2 (full-size textures),
+T6's right-hand tiles take clicks, the lone-Alt client keeps its menu closed,
+the pointer leaves at open and focus stays under `follow_mouse` 0, 1 and 2, and
+T7 logs no FS handler error. `--full` has not run on this build.
+
 ## Dry runs (build fcead38d6c1d, 2026-12-08)
 
-`accept.sh --quick`: 8 min 26 s. `accept.sh --full`: 18 min 33 s. One
-instance at a time, on a machine where other harness instances were running
-too. Counts are pass / fail / relative and the seconds each test took:
+The build before the hardening round; the failures listed here are fixed in
+`57f6883e9865` (above). `accept.sh --quick`: 8 min 26 s. `accept.sh --full`:
+18 min 33 s. One instance at a time, on a machine where other harness instances
+were running too. Counts are pass / fail / relative and the seconds each test
+took:
 
 | Test | `--quick` | `--full` |
 |---|---|---|

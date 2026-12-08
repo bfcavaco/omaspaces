@@ -117,13 +117,15 @@ The scripted tests start and stop their own instances (one at a time):
 ```sh
 native/test/smoke.sh "$(native/build.sh)"         # about 15 s; exit 0 = every check passed
 native/test/t9_load.sh                            # T9, a few minutes; instance "scripts"
+native/test/accept.sh "$so" --quick               # T1-T9 (test/README.md), about 9 min
+native/test/review_regress.sh "$so"               # the hardening review's findings, about 40 s
 ```
 
 `docs/status.md` lists every test, how to run the rest by hand, and the results.
 
 In the harness the plugin's state folder is `<instance>/xdg/state/omaspaces/`
-(`timing.log`, `clean-exit`). Wallpapers, theme and spacing come from the
-instance's XDG folders, like on the desktop:
+(`timing.log`, `clean-exit`, `unload-counts`). Wallpapers, theme and spacing come
+from the instance's XDG folders, like on the desktop:
 `xdg/state/omarchy/current/{background,theme/colors.toml}`,
 `xdg/config/omarchy/{shell.toml,workspace-backgrounds.json}`.
 
@@ -132,7 +134,7 @@ instance's XDG folders, like on the desktop:
 | | |
 |---|---|
 | Lua | `hl.plugin.omaspaces.toggle([open])` returns `handled` (false when declined: broken, locked, direct scanout, QML overlay open); `hl.plugin.omaspaces.state()` returns `{ open, state, broken, build, monitors = { { name, active, workspaces } } }` |
-| hyprctl | `hyprctl omaspaces toggle\|open\|close\|state\|dump` |
+| hyprctl | `hyprctl omaspaces toggle\|open\|close\|state\|dump`; the dump's `hooks` line counts what the build registered in Hyprland and took out again (bus and signal listeners, event-loop timers, tracked doLaters, key handler pushes, seat grabs, Lua functions, the hyprctl command, the bus event) |
 | Socket2 | `openlayer>>bfcavaco-omaspaces` and `closelayer>>bfcavaco-omaspaces` (what the QML overlay sends), `omaspaces>>opened`, `omaspaces>>closed` |
 | bus | `omaspaces.toggled` (bool), also usable from Lua: `hl.on("omaspaces.toggled", fn)`. Registering it is the one-instance check: a second build refuses to load |
 
@@ -158,9 +160,12 @@ outside it). Events: `key` (stamp of every key press), `toggle`, `state`, `commi
 `select`, `close`, `closed`, `cancel`, `broken`, `watchdog`, `begin` (render start,
 predicted presentation time `t`, `lead_ms`, `e`), `draw` (stage, tiles drawn and culled,
 pre-blurs before and after our nested calls, CPU time), `post`, `presented`, `assets`,
-`input` (take/release), `keyact` and `keyrel` (keys the handler got), `repeat`, `button`,
+`input` (take/release, a stale deferred release, the pointer leave held back for a button
+pressed before the open), `keyact` and `keyrel` (keys the handler got), `repeat`, `button`,
 `focusfix`, `pump` (workspaces, windows and surfaces given frame callbacks, how many were
-suspended), `reassert`, `handback`, `monitor`, `switch`, `load`, `unload`. Capped at 128 MB.
+suspended), `reassert`, `handback`, `monitor`, `switch`, `layeropened`, `quiet` (a closing
+window's wobble question silenced while the tiles draw), `load`, `unload`. `assets` also
+reports the full-size textures (`full mon= ws= want=` and `uploaded=`). Capped at 128 MB.
 
 ## Recovery
 
@@ -176,11 +181,17 @@ State folder: `~/.local/state/omaspaces/` (below, `ST`).
   our build in it. The newest Hyprland crash report then decides: if its Backtrace
   names `omaspaces-native-`, has no backtrace, or there is no report at all, the id is
   written to `ST/strikes` and never loaded again (a new build id gets a new chance); a
-  report whose backtrace names only another plugin strikes nothing. Clear a strike
-  with `sed -i '/^<id>$/d' ~/.local/state/omaspaces/strikes`.
+  report whose backtrace names another plugin (a `.so` outside `/usr` and `/lib`)
+  strikes nothing. A backtrace with only Hyprland and system libraries is noted in
+  `ST/hl-crashes` and strikes nothing the first time; a second such crash of the same id
+  strikes it. Clear a strike with `sed -i '/^<id>$/d' ~/.local/state/omaspaces/strikes`.
+- At every unload the plugin also appends its counts to `ST/unload-counts` (`<id>
+  <instance> listeners_live=0 timers_live=0 ...`, the dump's `hooks` line): T9 checks that
+  nothing of the build stayed registered. `load.sh` keeps the last 200 lines of
+  `clean-exit`, `hl-crashes` and `unload-counts` when one grows past 1000.
 - This crash-loop guard runs before the kill switch (unlike design 5.3), so the
   verdict is about the session that just ended even when the kill switch was on in
-  between. It only updates `strikes` and `session`; it never loads anything.
+  between. It only updates `strikes`, `hl-crashes` and `session`; it never loads anything.
 - A new id runs `test/smoke.sh` once before its first load (a nested sway and
   Hyprland, about 15 s): a pass records the id in `ST/smoke-ok`, a failure strikes it,
   and a test that could not run refuses this time without a strike.
