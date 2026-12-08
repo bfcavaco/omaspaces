@@ -70,6 +70,7 @@ extern "C" {
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <functional>

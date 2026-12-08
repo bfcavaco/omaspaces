@@ -25,6 +25,13 @@ OMASPACES_NS {
         Time::steady_tp seen{}; // when our bus listener saw it
     };
 
+    // A layer surface whose blur rule we turned off for a moment (render.cpp): the content of the
+    // rule's setprop slot before, put back as it was.
+    struct SBlurSaved {
+        PHLLSREF            ls;
+        std::optional<bool> setProp;
+    };
+
     // Per monitor, keyed by MONITORID; dropped on monitor.preRemoved/removed.
     struct SMonFrame {
         std::optional<Time::steady_tp> lastPresented, lastPump;
@@ -37,6 +44,9 @@ OMASPACES_NS {
         SBoard                         board;
         SFramePlan                     plan;
         std::array<STilePlan, kMaxTiles> scratch; // planFrame's working set (no allocation per frame)
+        std::vector<SBlurSaved>        deskBlurOff; // RENDER_BEGIN to POST_WINDOWS: the desktop's layers 0 and 1 under the scrim, unblurred
+        int                            deskOffs = 0; // how many in this render (debug)
+        bool                           preBlurStale = false; // its pre-blur may hold them unblurred: made again at full screen
         CHyprSignalListener            presented;
     };
 
@@ -64,8 +74,13 @@ OMASPACES_NS {
         SAnim                                     zoom;   // e: 0 = in its tile, 1 = full screen; one timeline for all monitors
         SAnim                                     others; // non-big tiles (M1: their shadows and frames only)
         SAnim                                     decor;  // the big tile's shadow and frame: in at OPEN, out at CLOSING
-        SAnim                                     selZoom, selPrevZoom;
-        SSelection                                sel, selPrev;
+        // One zoom timeline per tile, keyed by monitor and workspace id: QML's Behavior on scale
+        // per delegate (Service.qml:1559-1566). Whenever a tile's target changes (selected or
+        // not, active or not, big or not) it is retargeted from the value it has, so no tile
+        // ever snaps and a tile selected again continues from where it is (reconcileZoom).
+        // Missing = 1. Cleared at each open.
+        std::map<std::pair<MONITORID, WsNum>, SAnim> tileZoom;
+        SSelection                                sel;
         std::map<MONITORID, WsNum>                big;      // origin (opening) or target (closing) per monitor
         std::set<MONITORID>                       switched; // monitors a commit switched (texture instead of live wallpaper)
         std::optional<Time::steady_tp>            coverUntil;
@@ -106,6 +121,8 @@ OMASPACES_NS {
         // counters (dump, tests)
         uint64_t                                  toggles = 0, draws = 0, nestedPreBlurs = 0, culledTiles = 0;
         uint64_t                                  cursorRedraws = 0; // software cursors recorded again over a LAST_MOMENT draw (RR-04)
+        uint64_t                                  blurOffs = 0;      // layer surfaces drawn with their blur rule off (render.cpp)
+        bool                                      deskUnblurred = false; // since the open: a pre-blur may hold unblurred layers (render.cpp)
     };
 
     // The only static of the plugin: created in PLUGIN_INIT, deleted in PLUGIN_EXIT.
@@ -135,6 +152,17 @@ OMASPACES_NS {
     // activation) on the focused monitor moves the selection to the new active tile, shown, as
     // QML's open picks it. Our own commit switches in CLOSING, so it never comes here.
     void followActive(const PHLWORKSPACE& ws);
+
+    // Bus workspace.active while not CLOSED, any monitor: the tile that became active and the one
+    // that stopped being active get their zoom target again (an active tile is never zoomed).
+    void onActiveChanged(const PHLWORKSPACE& ws);
+
+    // The zoom of tile (mon, ws) at t: its timeline, 1 without one.
+    float tileZoomAt(MONITORID mon, WsNum ws, Time::steady_tp t);
+
+    // Every tile whose zoom target changed (selected or not, active or not, big or not) is
+    // retargeted at t from the zoom it has (QML's Behavior on scale, per delegate).
+    void reconcileZoom(Time::steady_tp t);
 
     // Monitor added or removed while not CLOSED (§10.5): the new monitor gets its origin tile and
     // grey; without the selection's monitor, the selection moves to the focused (or first) monitor;

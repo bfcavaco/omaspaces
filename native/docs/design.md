@@ -369,7 +369,8 @@ struct SOverview {
   bool     drawnSinceOpen = false;                   // watchdog
   int      framesSinceOpen = 0;                      // main-pass frames since the toggle (watchdog)
   bool     closedPending = false;                    // CLOSED side effects queued, not yet run (§6.3)
-  // per tile: SAnim selZoom (1 ↔ 1.09), shadow, frame; per monitor: SAnim grey and
+  // per tile: SAnim zoom (1 ↔ 1.09, keyed by monitor and workspace, Round A4), shadow, frame;
+  // per monitor: SAnim grey and
   // SMonFrame {lastPresented, t, drawn, main, postsWithoutDraw, lastPump}
 };
 ```
@@ -389,7 +390,7 @@ struct SOverview {
 - **Close and every reversal.** easeOutQuint. A full grow takes 220 ms. A reversal's duration is proportional to the distance left: T = 220·(1 − e0) towards the desktop and 300·e0 towards the mosaic, never less than one refresh.
 - **Other durations.**
   - The other tiles fade 1 → 0 in 120 ms (OutCubic) when closing, and back in 180 ms.
-  - Selection: 1 → 1.09 in 130 ms (OutBack 1.4).
+  - Selection: 1 → 1.09 in 130 ms (OutBack 1.4). Each tile has its own zoom timeline, as QML's `Behavior on scale` per delegate (Round A4): whenever a tile's target changes (selected or not, active or not, big or not) it is retargeted from the value it has, so fast navigation and key repeat never snap a tile, and a tile selected again continues from where it is. The timelines are cleared at each open: the selection then is the active tile, drawn at 1.
   - Grey: 220 ms. Shadow and frame: 160 ms.
 - `animations:enabled = false` sets every duration to 0.
 
@@ -494,7 +495,8 @@ Every call in 5–7 runs inside a `CNestedScope` (A.1): our listener ignores the
 - **Layers.** TRANSLATE (b.x, b.y)/S, then SCALE S.
 - **Windows.** (p + T)·S, with T = (b.x, b.y)/S − D and D = ws.m_monitor.m_position − mon.m_position, computed per tile. D = 0 under the board rule of §8.1, but computing it keeps a workspace that moves between monitors in the right place.
 - **Big tile.** b(e) = lerp(mosaic box, full screen, e) and r(e) = R·(1 − e). At e = 1, S = 1 and T = 0, which is the identity.
-- **Selection.** The selection zoom z scales b about its centre.
+- **Selection.** The selection zoom z scales b about its centre. A commit's target leaves its zoom as it grows: z(e) = 1 + (z − 1)·(1 − e), exact at e = 1.
+- **Draw order.** QML's z (`Service.qml:1557`): the tiles in index order, then the zoomed selection, then the big tile. The big tile exists only while OPENING and CLOSING (`Service.qml:1512`, `:1519`): at OPEN the origin is a plain tile (its picture at 0.9, zoomable once it is no longer active), and only its shadow and frame still fade in (Round A2).
 - **Wallpapers.** Pre-cropped to W:H (centred) in two sizes: W×H and W/4×H/4. No UV mapping is needed.
 
 ### 7.4 Wallpaper and layer source per tile
@@ -505,9 +507,11 @@ Every call in 5–7 runs inside a `CNestedScope` (A.1): our listener ignores the
 | Every other tile | Texture: the `workspace-backgrounds.json` entry, otherwise the current background | Live layer 1 |
 | The target on a monitor that switches (M1) | Texture; the cover hides the real layers until bfcavaco.background's slide ends (§9.4) | Live layer 1 |
 
-The cards are the same on every workspace of a monitor (F29), so the live layer is exact in every tile, and the old D2 (a card pop at the end of a switch) is gone. The cards' frosted glass under a tile hint is O3b. With the live layers, the origin tile at e ≈ 1 is pixel-identical to the desktop.
+The cards are the same on every workspace of a monitor (F29), so the live layer is exact in every tile, and the old D2 (a card pop at the end of a switch) is gone. The cards' frosted glass under a tile hint is O3b; since Round A small tiles draw them unfrosted (D11, §7.6). With the live layers, the origin tile at e ≈ 1 is pixel-identical to the desktop.
 
 Paths come from the XDG variables: `$XDG_CONFIG_HOME/omarchy/workspace-backgrounds.json` and `$XDG_STATE_HOME/omarchy/current/background`.
+
+The tile that grows to full screen with a switch, and the cover after it, use a full-size texture of the likely target (the selection when it is not the active tile; the commit's target), as QML's `fullWallpaper`. Round A5: navigation does not pay for it on the main thread. A second worker decodes it; the upload (1-11 ms on the main thread) waits until the selection has stayed on the tile for 100 ms while the overview is open, or happens on the next pickup when a commit needs it. A deferred upload never runs while CLOSING or CLOSED: after an Escape it would land on the close's animation for a picture nothing shows. The last 3 full-size textures per monitor are kept, so a tile selected again needs no upload; up to 2 decoded images per monitor are kept while open and freed at CLOSED with every pending request (`releaseIdle`, `assets.hpp`). Cost: up to 3 × 14.7 MB of textures per 2560×1440 output (59 MB each at 5K) stay until unload, against 1 before Round A; Asahi's memory is shared by the GPU. A commit that comes between the select and the end of the 100 ms (or of the decode, about 85 ms of CPU) pays the upload in the close's first frames; T10's `commit-upload` reports it.
 
 ### 7.5 Liveness: wake, pump, re-assert, hand back
 
@@ -538,8 +542,9 @@ Paths come from the XDG variables: `$XDG_CONFIG_HOME/omarchy/workspace-backgroun
 - **Blur.**
   - The problem: `renderAllClientsForWorkspace` queues a full-monitor pre-blur whenever one is due, and pre-blurs run at the end of the frame. Unprotected, later tiles would capture desktop + scrim + earlier tiles into the blur cache. Translucent windows (Omarchy's terminals at 0.96–0.985) would then show a blurred overview, in tiles and on the desktop after the close.
   - The fix: `CNestedScope` clears `m_blurFBDirty` and the scene resources' dirty flag for each nested call and restores both after it. Both are read first, and the monitor's flag is restored last, because the monitor adapter shares it (F24).
-  - Only Hyprland's own desktop pre-blur runs, so CLOSED needs no reset.
+  - Only Hyprland's own desktop pre-blur runs.
   - `backdrop_blur = 2` makes the scrim use `xray`, which reuses that cached pre-blur.
+  - **Layers' live blur (Round A, D11).** Hyprland gives background and bottom layers with a blur rule the live-blur path whatever `xray` says (`blockBlurOptimization`, Renderer.cpp:1053; SurfacePassElement.cpp:97), and every live blur blurs the whole output behind it again: about 1.2 ms of GPU and of Mesa's driver-thread CPU per copy and output frame with blur 12 × 4. With the Omasense cards in 5-6 tiles per output that was about ten live blurs per output frame, 30 frames per second per output on 3 outputs. So the plugin turns the blur rule of a monitor's layer-0 and layer-1 surfaces off at the setprop level just around its own layer calls in small tiles (`shouldBlur()` reads the rule, LayerSurface.cpp:520-530; `renderLayer()` reads it once per call), and for the desktop's own layers 0 and 1 from RENDER_BEGIN to POST_WINDOWS when the overview is drawn over them (under the scrim or the big tile). Each slot goes back to what it held before the render ends; nothing else is changed. The big tile keeps the blur, weighed by its e on the surface elements its own call added (Hyprland takes the weight as the blur strength: the blur radius and the blurred backdrop's alpha both grow with e, as in its own fades), so its cards frost in as it grows and the handover stays exact (T5). While the big tile covers the output (the open's first frame, the close's last frames, the cover) the desktop's layers keep their blur, and the first such render after an unblurred one marks the monitor's pre-blur dirty, so translucent windows in the big tile sample a pre-blur of the blurred layers and the handover stays exact (T5). At CLOSED every monitor's pre-blur is marked dirty as well. What remains per output frame: the scrim, the bar and the dock, plus the big tile while it grows or shrinks (the timing log's `blurs` lines).
 - **Direct scanout.** If `render:direct_scanout` ≠ 0, a fullscreen window could skip composition while input is held, and Hyprland has no API to block that (F13). So `toggle()` declines and QML opens. The live value is 0.
 
 ### 7.7 Cost (estimates per monitor-frame; T8 measures them)
@@ -638,7 +643,11 @@ On this machine:
 - **D7.** Keyboard focus never leaves the client: no focus churn, no switch retry (unless the O22 fallback is needed).
 - **D8.** Hidden clients run while the overview is up, which adds load until the close.
 - **D9.** A workspace is not repeated on another monitor's board (§8.1).
-- **D10.** The open starts at full speed from the key's time. `open_bezier = 0.3,0,0.15,1` restores the QML curve.
+- **D10.** The open starts at full speed from the key's time. `open_bezier = 0.3,0,0.15,1` restores the QML curve. An arrow while it opens ends the open within 80 ms (Round A3), so the origin does not cover the neighbour that zooms in.
+- **D11 (Round A).** In small tiles the Omasense cards are live but not frosted: drawn without Hyprland's live blur, at their own translucency (§7.6), until M2. QML frosts them with the tile's own thumbnail wallpaper at tile scale (`Service.qml:1690-1710`), and 57f6883e9865 frosted them with live blur (sampling the scrim, about ten live blurs per output frame: the lost frame rate). That look needs M2's tile framebuffers (O3b). At rest this is the only picture difference from 57f6883e9865: in a frozen scene every tile without cards, the gap and the scrim are pixel-identical; tiles with cards differ only on the cards (up to 66 levels). The big tile's cards frost in with e (the blur radius and its alpha grow with e) as it grows to the desktop, so the close ends exact. The desktop's own layers under the scrim lose their blur too, which the scrim's blur hides (at most 4 levels). Interim options if the flat cards are not acceptable until M2: live blur for the active tile only (about 1.2 ms per output frame; it samples the scrim, not the wallpaper), or a pre-blurred copy of the tile's wallpaper under the cards (QML's own fake frost, needs clipping to the card shapes).
+- **Round A behaviour (parity with QML, `Service.qml:1495-1530`).** Each tile has its own zoom timeline (§6.2): the old selection shrinks back from where it is while the new one zooms in, key repeat never snaps a tile, and no tile is seeded at 1.09 at the open. Every close drops the selection's zoom (QML's `entering` is set at each close, `Service.qml:815`, and `zoomed` needs `!entering`), a commit's target as it grows (§7.3). Draw order is QML's z (§7.3), and at OPEN the origin is a plain tile. An arrow while the open still runs ends it within 80 ms of now (D10; counted from the select, not from the key's time, so a late key does not end the open in one frame); the arrow's own first frame may still show the enlarged origin over the neighbour by up to about 25 px (scene m1; 33 px for 3-4 frames before Round A).
+- **D12 (known, before and after Round A).** A commit target that shows a wallpaper texture steps from 0.9 to 1 at the first CLOSING frame (QML fades its opacity over 160 ms); after a switch while open the old origin's wallpaper changes in one frame from the live layer 0 to its texture; the live layer 0 in the active tile is not clipped to the tile's rounded corners. M2's tile framebuffers clip it; the other two are small follow-ups.
+- **D13 (until M3).** Tiles cannot be reordered by dragging them with the mouse, nor with Shift+arrows (§9.6); Alt+Shift+Up opens the QML overview for that.
 
 ## 9. Input and actions
 
@@ -920,7 +929,7 @@ Open questions for M0, each with its fallback. Must-pass questions are marked.
 | O1 (must) | Are windows, popups, subsurfaces, titlebars.so bars and fullscreen windows placed right under the hint, via the member pointer from POST_WINDOWS? | Bring the M2 tile framebuffers forward |
 | O2 | Does anything clip window elements to the tile? | M1 accepts D4 |
 | O3 (must) | Does `renderLayer` place layers 0 and 1 right under a hint? | Wallpaper textures everywhere |
-| O3b | What do the Omasense frosted glass and its cost look like in small tiles? | Omasense only in the active tile until M2 (D2 returns) |
+| O3b | What do the Omasense frosted glass and its cost look like in small tiles? | Omasense only in the active tile until M2 (D2 returns). Round A: the cost was the frame rate (§7.6); the cards are drawn unfrosted in small tiles (D11) |
 | O4 | Scrim blur, live vs xray: cost and look | T8 picks `backdrop_blur` |
 | O5 (must for mpv, foot) | Does the pump give 60 fps with no protocol errors, and restore suspension? What are the browser resume times? | Frame callbacks per surface only |
 | O6 | Keysyms through the given keyboard (layouts, `caps:escape`) | Evdev codes |

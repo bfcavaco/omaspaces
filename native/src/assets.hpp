@@ -17,12 +17,17 @@
 //   $XDG_CONFIG_HOME/omarchy/workspace-backgrounds.json { workspaces: { "<id>": { path } } }
 //
 // Full-size textures (the monitor's whole pixel size) for the tile that grows to full screen with
-// a switch and for the cover after it (§9.4), as QML's fullWallpaper: one per monitor, of the
-// likely target (the selection when it is not the active tile; the commit's target). A second
-// worker decodes them, latest request per monitor wins; the texture stays until another workspace
-// of that monitor is wanted, the monitor goes, or unload. Memory bound: one full-size texture per
-// monitor (5120x2880 is 59 MB), plus one decoded image in flight per monitor while it is replaced.
-// Until it is uploaded, the quarter-size texture stands in.
+// a switch and for the cover after it (§9.4), as QML's fullWallpaper: of the likely target (the
+// selection when it is not the active tile; the commit's target). A second worker decodes them,
+// latest request per monitor wins. Navigation does not pay for them on the main thread (Round
+// A5): a decoded image waits until the selection has stayed on its tile for kFullSettleMs while
+// the overview is open (a commit uploads it at once, on the next pickup; after a close without a
+// commit it is not uploaded at all), and the last kFullKeep textures and kFullPixKeep decoded
+// images per monitor are kept while open, so a tile selected again needs neither a decode nor
+// an upload. At CLOSED the decoded images go (releaseIdle); the textures go when the monitor
+// goes, or at unload. Memory bound per monitor: kFullKeep full-size textures (2560x1440 is
+// 14.7 MB each, 5120x2880 59 MB) at all times, plus kFullPixKeep decoded images and one decode
+// in flight while open. Until it is uploaded, the quarter-size texture stands in.
 //
 // A stop (unload, exit) waits for the image being decoded, if any: it is checked after the decode
 // and between the crops, so the stall is one image's decode at most (RR-05).
@@ -58,9 +63,18 @@ OMASPACES_NS {
         // the tile is at least half the output wide; the full-size texture when it is there.
         SP<Render::ITexture>        wallpaper(WsNum id, const PHLMONITOR& mon, bool full);
 
-        // Main thread: decode the full-size wallpaper of workspace id for mon (the likely target),
-        // unless it is there or on its way. Never blocks.
-        void wantFull(const PHLMONITOR& mon, WsNum id);
+        // Main thread: the full-size wallpaper of workspace id for mon (the likely target): decoded
+        // unless it is there or on its way, uploaded once the request has stood for
+        // kFullSettleMs, or on the next pickup when now (a commit). Never blocks.
+        void wantFull(const PHLMONITOR& mon, WsNum id, bool now = false);
+        // Main thread: whether wallpaper(id, mon, true) would give the full-size texture (dump, tests).
+        bool hasFull(WsNum id, const PHLMONITOR& mon) const;
+
+        static constexpr int kFullKeep = 3, kFullPixKeep = 2;
+        static constexpr int kFullSettleMs = 100;
+        // Main thread, at CLOSED: every pending request and decoded image goes (nothing will show
+        // them); the textures stay (kFullKeep per monitor).
+        void releaseIdle();
         // monitor.preRemoved / removed: its full-size texture and pending decode go.
         void dropMonitor(MONITORID id);
         const SP<Render::ITexture>& shadow() const {
@@ -120,7 +134,8 @@ OMASPACES_NS {
         void worker(std::stop_token st);
         void fullWorker(std::stop_token st);
         void pickup();
-        void pickupFull();
+        // Uploads what may go up now; returns the ms until the next deferred upload, or -1.
+        int  pickupFull();
         void checkSources();
         void apply(SResult& r);
         static void freeResult(SResult& r) noexcept;
@@ -158,13 +173,27 @@ OMASPACES_NS {
             WsNum                id = 0;
             SP<Render::ITexture> tex;
         };
-        std::jthread                              m_fullThread;
-        std::condition_variable_any               m_fullCv;
-        std::map<MONITORID, std::pair<SFullKey, WsNum>> m_fullJobs; // guarded by m_mutex: the latest request per monitor
-        std::vector<SFullDone>                    m_fullDone;         // guarded by m_mutex
-        bool                                      m_fullBusy = false; // guarded by m_mutex
-        std::unordered_map<MONITORID, SFullKey>   m_fullWanted;       // requested and not uploaded yet (main thread)
-        std::unordered_map<MONITORID, SFullTex>   m_full;             // at most one per monitor
-        uint64_t                                  m_fullUploads = 0;
+        struct SFullPixel { // decoded, its upload deferred (main thread)
+            SFullKey         key;
+            WsNum            id      = 0;
+            cairo_surface_t* surface = nullptr;
+        };
+        struct SFullWant { // requested and not uploaded yet (main thread)
+            SFullKey        key;
+            WsNum           id = 0;
+            Time::steady_tp since{}, uploadAt{};
+            bool            failed = false; // not asked for again until the file or the size changes
+            bool            now    = false; // a commit's: uploaded on the next pickup, in any state
+        };
+        static void freePixels(std::deque<SFullPixel>& d) noexcept;
+        std::jthread                                          m_fullThread;
+        std::condition_variable_any                           m_fullCv;
+        std::map<MONITORID, std::pair<SFullKey, WsNum>>       m_fullJobs;         // guarded by m_mutex: the latest request per monitor
+        std::vector<SFullDone>                                m_fullDone;         // guarded by m_mutex
+        bool                                                  m_fullBusy = false; // guarded by m_mutex
+        std::unordered_map<MONITORID, SFullWant>              m_fullWanted;       // main thread
+        std::unordered_map<MONITORID, std::deque<SFullTex>>   m_full;             // main thread, most recently wanted first
+        std::unordered_map<MONITORID, std::deque<SFullPixel>> m_fullPix;          // main thread, newest first
+        uint64_t                                              m_fullUploads = 0, m_fullDecodes = 0, m_fullReused = 0;
     };
 }

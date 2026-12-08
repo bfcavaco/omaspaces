@@ -95,7 +95,10 @@ OMASPACES_NS {
                 if (!g)
                     return;
                 guarded("reassert", [] { live::reassert("workspace.active"); });
-                guarded("follow", [&] { followActive(ws); }); // a bind's switch moves the selection (gap c)
+                guarded("follow", [&] {
+                    followActive(ws);    // a bind's switch moves the selection (gap c)
+                    onActiveChanged(ws); // then every tile's zoom target again (an active tile is never zoomed)
+                });
             }));
             add(ev.workspace.specialActive.listen([](const PHLWORKSPACE&, const PHLMONITOR&) {
                 if (g)
@@ -189,6 +192,8 @@ OMASPACES_NS {
             compat::unregisterAll();      // 7. event, hyprctl command, Lua functions
             g->assets.releaseTextures();  // 8. textures, on the main thread
             render::releaseQuieted();     //    the no_wobble properties we set (render.hpp)
+            render::releaseBlurOffs();    //    the blur rules we turned off (none outside a render)
+            render::blurBack();           //    no pre-blur of the overview stays
             try {                         // 9. clean-exit marker (load.sh's crash-loop guard)
                 writeCleanExit();
             } catch (...) {}

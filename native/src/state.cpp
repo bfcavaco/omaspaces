@@ -13,6 +13,9 @@ OMASPACES_NS {
         constexpr float kOthersOutMs = 120, kOthersInMs = 180; // non-big tiles at a close / a reversal
         constexpr float kDecorInMs = 160, kDecorOutMs = 120;   // big tile's shadow and frame
         constexpr float kSelZoom = 1.09F;
+        // A selection change while OPENING ends the open within this (or sooner): the origin is
+        // still 1.04-1.17x 150-250 ms after the key and would cover the tile that zooms in.
+        constexpr float kOpenTailMs = 80;
 
         float dur(float ms) {
             return g->animsOn ? ms : 0.F;
@@ -54,6 +57,8 @@ OMASPACES_NS {
         // comes first drops them. The state is CLOSED at once either way, so nothing more is drawn.
         void finish(bool inlineEffects) {
             enter(EState::CLOSED);
+            render::releaseBlurOffs(); // backstop: a render that aborted before POST_WINDOWS
+            render::blurBack();        // no pre-blur made during the overview stays (render.hpp)
             g->closedAt      = Time::steadyNow();
             g->closedPending = true;
             g->closedLater.reset();
@@ -102,6 +107,47 @@ OMASPACES_NS {
                 const float target = toZero || m->m_id == g->sel.monitor ? 0.F : 1.F;
                 f.grey.retarget(target, t, ms, ECurve::OUT_CUBIC);
             }
+        }
+
+        bool isActiveTile(MONITORID mon, WsNum ws) {
+            const auto m = monitorById(mon);
+            if (!m || !m->m_activeWorkspace)
+                return false;
+            const auto id = m->m_activeWorkspace->numberedID();
+            return id && *id == ws;
+        }
+
+        // The zoom tile (mon, ws) goes to: QML's zoomed (Service.qml:1506) is highlighted &&
+        // !isActive && !entering && !isOrigin. QML sets entering at every close, with or without
+        // a chosen tile (Service.qml:815), so no tile keeps its zoom while CLOSING; isOrigin is
+        // the big tile while OPENING (model.cpp).
+        float zoomTarget(MONITORID mon, WsNum ws) {
+            if (!g->sel.shown || g->sel.monitor != mon || g->sel.workspace != ws || isActiveTile(mon, ws))
+                return 1.F;
+            if (g->state == EState::CLOSING)
+                return 1.F;
+            if (g->state != EState::OPEN)
+                if (const auto it = g->big.find(mon); it != g->big.end() && it->second == ws)
+                    return 1.F;
+            return kSelZoom;
+        }
+    }
+
+    // QML's Behavior on scale, per tile: every tile whose target changed is retargeted at t from
+    // the value it has (OutBack, 130 ms); settled tiles at 1 drop out. The selection gets a
+    // timeline when it needs one. Called at every event that can change a target.
+    void reconcileZoom(Time::steady_tp t) {
+        if (g->sel.shown && g->sel.workspace > 0 && zoomTarget(g->sel.monitor, g->sel.workspace) != 1.F)
+            g->tileZoom.try_emplace({g->sel.monitor, g->sel.workspace}, SAnim::constant(1));
+        for (auto it = g->tileZoom.begin(); it != g->tileZoom.end();) {
+            SAnim&      a    = it->second;
+            const float want = zoomTarget(it->first.first, it->first.second);
+            if (a.to != want)
+                a.retarget(want, t, dur(kSelectMs), ECurve::OUT_BACK);
+            if (a.to == 1.F && a.done(t))
+                it = g->tileZoom.erase(it);
+            else
+                ++it;
         }
     }
 
@@ -247,13 +293,13 @@ OMASPACES_NS {
                     g->big = activePerMonitor();
                     g->switched.clear();
                     g->coverUntil.reset();
-                    g->sel         = focusedActive();
-                    g->selPrev     = {};
-                    g->zoom        = SAnim{.from = 1, .to = 0, .durMs = openMs(), .start = t0, .kind = ECurve::BEZIER, .bez = &g->openCurve};
-                    g->others      = SAnim::constant(1);
-                    g->decor       = SAnim::constant(0);
-                    g->selZoom     = SAnim::constant(kSelZoom);
-                    g->selPrevZoom = SAnim::constant(1);
+                    // The selection is the active tile, which is drawn at 1: no tile is zoomed,
+                    // so a switch while open starts every tile from the zoom it shows.
+                    g->sel    = focusedActive();
+                    g->tileZoom.clear();
+                    g->zoom   = SAnim{.from = 1, .to = 0, .durMs = openMs(), .start = t0, .kind = ECurve::BEZIER, .bez = &g->openCurve};
+                    g->others = SAnim::constant(1);
+                    g->decor  = SAnim::constant(0);
                     for (const auto& m : State::monitorState()->monitors()) {
                         if (!m)
                             continue;
@@ -290,6 +336,7 @@ OMASPACES_NS {
                     g->coverUntil.reset();
                     retargetGreys(t0, dur(kGreyMs), false);
                     enter(EState::OPENING);
+                    reconcileZoom(t0); // the selection zooms again (QML: entering ends)
                     input::take(); // also cancels a pending release
                     live::wake(now);
                     break;
@@ -308,6 +355,7 @@ OMASPACES_NS {
         retargetGreys(t0, g->zoom.durMs, true);
         input::releaseLater(); // never inside the handler stack's dispatch (A.6)
         enter(EState::CLOSING); // the pump stops (§7.5)
+        reconcileZoom(t0);      // a commit's target leaves its zoom as it grows
     }
 
     void closeOverview(const char* why) {
@@ -345,14 +393,15 @@ OMASPACES_NS {
         // workspace on another monitor); the M1 cover (§9.4) holds every monitor that changed.
         const auto after = activePerMonitor();
         g->big           = after;
+        reconcileZoom(t0);
         for (const auto& [mon, ws] : after)
             if (const auto it = before.find(mon); it == before.end() || it->second != ws)
                 g->switched.insert(mon);
         if (!g->switched.empty())
             g->coverUntil = now + std::chrono::milliseconds(anim + 30);
-        for (const MONITORID m : g->switched) // the growing tile and the cover show these (§9.4)
+        for (const MONITORID m : g->switched) // the growing tile and the cover show these (§9.4): uploaded now
             if (const auto it = after.find(m); it != after.end())
-                g->assets.wantFull(monitorById(m), it->second);
+                g->assets.wantFull(monitorById(m), it->second, /*now=*/true);
         tlog("commit", "mon={} ws={} switched={} monitors_switched={} cover_ms={}", s.monitor, s.workspace, switched ? 1 : 0, g->switched.size(),
              g->coverUntil ? msBetween(now, *g->coverUntil) : 0.F);
         damageAll();
@@ -362,17 +411,20 @@ OMASPACES_NS {
         if (s == g->sel)
             return;
         const bool sameTile = s.monitor == g->sel.monitor && s.workspace == g->sel.workspace;
-        if (!sameTile || s.shown != g->sel.shown) {
-            if (g->sel.shown) { // the old one shrinks back from where it is
-                g->selPrev     = g->sel;
-                g->selPrevZoom = g->selZoom;
-                g->selPrevZoom.retarget(1, t, dur(kSelectMs), ECurve::OUT_BACK);
-            }
-            if (s.shown)
-                g->selZoom = SAnim{.from = 1, .to = kSelZoom, .durMs = dur(kSelectMs), .start = t, .kind = ECurve::OUT_BACK};
+        // The user navigates while the origin still settles into its slot: the open ends within
+        // kOpenTailMs from where it is (e continuous, as a reversal), so the origin never covers
+        // the tile that zooms in (review C3). The tail counts from now, not from the key's time:
+        // a late key (up to 50 ms old) would otherwise have spent most of the tail already, and
+        // the open would end in one frame.
+        if (g->state == EState::OPENING && !sameTile && s.shown) {
+            const auto  tt   = std::max(t, Time::steadyNow());
+            const float left = g->zoom.durMs * (1 - g->zoom.progress(tt));
+            if (left > kOpenTailMs)
+                g->zoom.retarget(0, tt, kOpenTailMs, ECurve::BEZIER, &g->openCurve);
         }
         const MONITORID old = g->sel.monitor;
         g->sel              = s;
+        reconcileZoom(t); // the old one shrinks back from where it is, the new one zooms in
         if (old != s.monitor)
             retargetGreys(t, dur(kGreyMs), false);
         wantFullFor(s); // the likely target of a close with a switch: its full-size wallpaper
@@ -393,6 +445,17 @@ OMASPACES_NS {
             return; // not a tile of that monitor's board
         tlog("follow", "mon={} ws={} from_mon={} from_ws={}", s->monitor, s->workspace, g->sel.monitor, g->sel.workspace);
         select(*s, Time::steadyNow());
+    }
+
+    void onActiveChanged(const PHLWORKSPACE& ws) {
+        if (!g || g->state == EState::CLOSED || !ws)
+            return;
+        reconcileZoom(Time::steadyNow());
+    }
+
+    float tileZoomAt(MONITORID mon, WsNum ws, Time::steady_tp t) {
+        const auto it = g->tileZoom.find({mon, ws});
+        return it == g->tileZoom.end() ? 1.F : it->second.value(t);
     }
 
     void onMonitorAdded(const PHLMONITOR& mon) {
@@ -455,6 +518,7 @@ OMASPACES_NS {
         if (g->state == EState::OPENING && g->zoom.done(t)) {
             enter(EState::OPEN);
             g->decor.retarget(1, t, dur(kDecorInMs), ECurve::OUT_CUBIC);
+            reconcileZoom(t); // the origin is a plain tile from now on
         } else if (g->state == EState::CLOSING && g->zoom.done(t) && (!g->coverUntil || t >= *g->coverUntil))
             finish(/*inlineEffects=*/false);
     }
@@ -466,6 +530,10 @@ OMASPACES_NS {
         guarded("closed handback", [] { live::handBack(); });
         guarded("closed focus", [] { input::closedFocus(); }); // the closing guard ends, focus back
         guarded("closed cursor", [] { Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_UNKNOWN); });
+        guarded("closed assets", [] {
+            if (g)
+                g->assets.releaseIdle();
+        }); // decoded wallpapers (assets.hpp)
         guarded("closed announce", [] {
             if (g && g->announced)
                 compat::announceClosed();

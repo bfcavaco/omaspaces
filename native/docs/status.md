@@ -2,7 +2,9 @@
 
 State on 2026-12-08, build `57f6883e9865`: the sources of commit 76d5627 (the
 hardening round), unchanged since; later commits change docs and tests only.
-Every number here was measured on this build unless a line names another. The
+Round A (build `eee7d74a32be`, section "Round A" below) changed the sources
+after the first live trial; its numbers are in its own section. Every other
+number here was measured on `57f6883e9865` unless a line names another. The
 numbers of the build before it, `fcead38d6c1d`, are in this file's history
 (commit 27ed524). Hyprland 0.57.2 on aarch64 (Asahi, GLES).
 
@@ -310,6 +312,71 @@ The M1 gaps closed in the same round:
   the hyprctl command and the bus event. T9 checks the counts of every build
   it unloads: nothing stays registered.
 
+## Round A (build `eee7d74a32be`): the first live trial's feedback
+
+The user ran `57f6883e9865` live on 3 outputs (2560x1440 @ 59.951, blur 12 x 4,
+the Omasense cards as a bottom layer with an animated blur rule, wobble on) and
+reported: (1) the active tile keeps its zoom when navigating, and navigation
+zooms lost smoothness; (2) the tiles' pictures got a bit pixelated; (3) tiles
+cannot be reordered by dragging; (4) the zoom into a tile at a commit looks
+like it lost frames. Round A addresses (1), (2) and (4); (3) is M3 (design
+§9.6, D13). Not yet confirmed live.
+
+What changed and why:
+
+- **A1, the cost (1, 4).** Hyprland gives a layer-0/1 surface with a blur rule
+  the live-blur path in every tile, and each live blur re-blurs the whole
+  output: with the cards in 5-6 tiles, about ten live blurs per output frame,
+  which held the overview near 30 fps per output. The plugin now turns the
+  blur rule off (setprop level, restored by the end of each render) around its
+  own layer calls in small tiles and, while it draws over them, for the
+  desktop's layers 0/1 (design §7.6). The big tile keeps the blur, weighed by
+  e. Cost: the cards in small tiles are unfrosted (D11), the one visible
+  difference from `57f6883e9865` at rest. **The user should choose** between
+  this and an interim frost (D11) before the next live trial; crops:
+  `/tmp/claude-1000/s/390765279229/scratchpad/roundA/review-visual/out/rest-t31-ab.png`
+  (top `57f6883e9865`, bottom Round A).
+- **A2/A4, the zoom (1).** One zoom timeline per tile (QML's `Behavior on
+  scale` per delegate), cleared at each open; the origin is a plain tile at
+  OPEN, so the active tile no longer keeps or regains a zoom; QML's draw order;
+  every close drops the selection's zoom (QML's `entering`); a commit's target
+  leaves its zoom as it grows.
+- **A3, an arrow during the open.** The open ends within 80 ms of the select
+  (counted from now, not from the key's time), so the still-enlarged origin no
+  longer covers the neighbour that zooms in for 3-4 frames.
+- **A5, the pictures (2).** Full-size wallpapers: an LRU of 3 textures per
+  monitor, the upload deferred until the selection has stood 100 ms while open
+  (a commit's at once; none after an Escape), decoded images freed at CLOSED.
+  Point (2) has a second cause, the quarter-size thumbnails in tiles (QML
+  samples full-size pictures); that is M2's picture-quality round (T12).
+
+Numbers (harness, shared host; T10 is new, `test/t10_smooth_live.sh`):
+
+| | `57f6883e9865` | Round A |
+|---|---|---|
+| navigation intervals over 1.5 refreshes (T10, interleaved A/B) | 278/281, 264/273 | 0/522, 0/522 |
+| Mesa driver-thread CPU per output frame (nav + repeat) | 5.79, 5.95 ms | 0.22, 0.33 ms (0.20 on `eee7d74a32be`) |
+| key wait p50 | 37-50 ms | 0-12 ms |
+| selection zoom progress in its first frame | 0.82-0.88 (a pop) | 0.37-0.53 (an OutBack rise) |
+| first CLOSING frame's e | 0.65-0.92 | 0.05-0.61 (depends on the prediction lead) |
+| arrow 150 ms into the open (scene m1) | origin over the neighbour 3-4 frames, up to 33 px | 1 frame, up to 26 px |
+| resident memory after navigating every tile | | +118 to +134 MB (textures LRU; decoded images now freed at CLOSED) |
+
+Under the same contention a reviewer measured 48-54 fps per output for
+navigation against 20-31 fps, and OPEN at rest 51.6 against 11 fps. The close
+(complaint 4) renders no cheaper than before (CLOSING render p50 5-6 ms in
+both builds); it gains from the shorter key wait and the smaller jump at its
+first frame. T10's `intervals-closing` now judges it on its own (0/236 on
+`eee7d74a32be`); it must be confirmed at 60 fps on 3 outputs live.
+
+Battery on `eee7d74a32be` (nested, rF prefix): smoke PASS, T10 PASS (rc 0),
+T5 18/0 (2 relative), T4 42/0, T6 23/0, T7 --quick 36/0, review_regress 11/0.
+T10 is a gate only on an idle host (load it cannot see, such as the live
+session's GPU, slows every state alike); accept.sh runs it up to three times.
+T5's switch-cover can miss its tolerance by 1-13 levels on the newly focused
+window's border, whose colour animation still runs; this flake shows with
+`57f6883e9865` too (1 of 3 runs).
+
 ## Open questions O1-O26 (design §14)
 
 Must-pass questions are marked (must). "Measured on `fcead38d6c1d`" marks
@@ -388,11 +455,14 @@ evidence that was not taken again on this build.
   whose size, scale or rotation changed are requested by the sources watch,
   which runs every 3 s; until they arrive its tiles have no wallpaper texture
   of the new size.
-- **The closing-window error's caller.** The fix for Hyprland's "doesn't have FS
-  handler assinged" (T7) silences the wobble question of windows that close
-  while the tiles draw. What asks that question once per frame after the render
-  stages is not known; the conditions are measured (a blurred layer-1 surface
-  in the tiles, wobble enabled, the overview drawn), see `src/render.hpp`.
+- **The closing-window error's caller** (found 2026-12-08, nested runs with log
+  markers). Hyprland's own: unmapWindow()'s 0.01 px close move reaches
+  CWindowEffectsController::onPositionUpdate() on every animation tick until
+  the client destroys the surface. The wobble's shouldEnable() then asks the
+  fullscreen controller about a window without a workspace, 8 times per tick.
+  It also happens with the overview closed and without the plugin (T8's
+  teardown, slow clients). The T7 fix only quiets windows that close while the
+  tiles draw. See `src/render.hpp`.
 - **Selection after a bind's switch.** It moves to the new active tile of the
   focused monitor, as QML's open picks it. QML's own rebuild while open keeps
   the selected workspace id instead, so a switch on another monitor leaves the

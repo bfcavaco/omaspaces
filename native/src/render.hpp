@@ -19,17 +19,27 @@ OMASPACES_NS {
         // hyprctl omaspaces dump: state and each monitor's last plan, one line per tile.
         std::string dump();
 
-        // The closing-window error (T7): while our tiles draw a blurred layer-1 surface (the
-        // Omasense cards), every frame of a window's fade-out (unmapped, not yet destroyed) asks
-        // its wobble transformer whether it may wobble (after the render stages, before the next
-        // animation tick; the exact caller is not known), and shouldEnable() asks the fullscreen
-        // controller, which dropped that window's handler at the unmap: "window foot doesn't
-        // have FS handler assinged" in Hyprland's log, 8 times per frame (measured in the
-        // live-light scene: none with blur off, with wobble off or without the nested layer 1,
-        // none with the overview closed). The window's no_wobble property is set for the fade, so
-        // shouldEnable() returns before that question. Only at the setprop level, never over a
-        // value someone else set there; taken back if the window maps again (an X11 window can)
-        // and at unload.
+        // The closing-window error (T7) is Hyprland's own: unmapWindow() starts a 0.01 px move of
+        // the window (Window.cpp, "it has to be animated"; a fullscreen window also shrinks back)
+        // and onUnmap() drops its workspace. Each animation tick until the client destroys the
+        // surface hands that move to CWindowEffectsController::onPositionUpdate(), and the wobble
+        // transformer it makes asks CWobbleTransformer::shouldEnable() 8 times (onPositionUpdate,
+        // record(), the window's damage through transformBoxForDamage() and active(), the wobble's
+        // tick listener; up to 11 while a larger move keeps it going). shouldEnable() asks the
+        // fullscreen controller, which has no handler for a window without a workspace: "window
+        // foot doesn't have FS handler assinged" in Hyprland's log. Measured in nested runs with
+        // log markers (no debugger): none with wobble disabled or a no_wobble rule; the same lines
+        // with the overview closed and without the plugin whenever a tick falls between a
+        // client's unmap and its destroy (some of T8's teardown closes; a client that waits 100 ms
+        // logs about 400). T7 measured 8-16 per close while our tiles draw a blurred layer-1
+        // surface (the Omasense cards: since Round A only the big tile, while OPENING and
+        // CLOSING), so the window's no_wobble property is set for the fade and shouldEnable()
+        // returns before that question; kept for every state but CLOSED, whatever the tiles draw;
+        // at CLOSED it is left to Hyprland. Only at the setprop level, never over a value someone
+        // else set there; taken back if the window maps again (an X11 window can) and at unload.
+        // Not this: the same line at a new window's first commit, before it has a workspace,
+        // which Hyprland logs after some config loads with or without the plugin (an early rule
+        // read with a fullscreen matcher; T7 winopen).
         //
         // Bus window.close (inside unmapWindow) while the overview is drawn (not CLOSED).
         void onWindowClose(const PHLWINDOW& w);
@@ -39,5 +49,13 @@ OMASPACES_NS {
         void quietClosingWindows();
         // Unload: every property we set goes back.
         void releaseQuieted() noexcept;
+
+        // Unload, monitor removal, CLOSED: every blur rule we turned off goes back (render.cpp: they are
+        // back by the end of each render already; this is the backstop).
+        void releaseBlurOffs() noexcept;
+        // At CLOSED and at unload: if the desktop's layers were drawn without blur during the
+        // overview, every monitor's pre-blur is marked dirty, so the next render makes it again
+        // from the blurred layers (none stays from the overview).
+        void blurBack() noexcept;
     }
 }

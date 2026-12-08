@@ -177,48 +177,62 @@ OMASPACES_NS {
             if (found < 0) {
                 found            = std::clamp(g->sel.lastIndex, 0, b.n - 1);
                 g->sel.workspace = b.tiles[found].id;
+                reconcileZoom(t); // the tile it names now zooms in, from where it is
             }
             g->sel.lastIndex = found;
         }
         const bool  selHere  = g->sel.shown && g->sel.monitor == mon->m_id;
-        const bool  prevHere = g->selPrev.monitor == mon->m_id;
         const bool  switched = g->switched.contains(mon->m_id);
         const CBox  full{0, 0, W, H};
+        // QML's big is the origin only while it reveals and the target only while it enters
+        // (Service.qml:1512, :1519). At rest (OPEN) the origin is a tile like the others: drawn
+        // in index order, its picture at 0.9 (:1647), zoomable once it is no longer active (a
+        // switch while open); only its shadow and frame still fade in (decor, 160 ms).
+        const bool  settled  = g->state == EState::OPEN;
 
         std::array<STilePlan, kMaxTiles>& tiles = f.scratch;
-        int                               bigIdx = -1, selIdx = -1, prevIdx = -1;
+        int                               bigIdx = -1, zoomIdx = -1;
         for (int i = 0; i < b.n; ++i) {
-            STilePlan& tp = tiles[i];
-            tp            = STilePlan{};
-            tp.id         = b.tiles[i].id;
-            tp.ws         = b.tiles[i].ws;
-            tp.index      = i;
-            tp.active     = i == b.active;
-            tp.big        = bigIt != g->big.end() && tp.id == bigIt->second;
-            tp.selected   = selHere && tp.id == g->sel.workspace;
-            const CBox base = tileBox(p.layout, i);
+            STilePlan& tp     = tiles[i];
+            tp                = STilePlan{};
+            tp.id             = b.tiles[i].id;
+            tp.ws             = b.tiles[i].ws;
+            tp.index          = i;
+            tp.active         = i == b.active;
+            const bool bigRole = bigIt != g->big.end() && tp.id == bigIt->second;
+            tp.big            = bigRole && !settled;
+            tp.selected       = selHere && tp.id == g->sel.workspace;
+            // Every tile has its own zoom timeline (state.cpp reconcileZoom): 1 unless it is the
+            // selection or still shrinking back from it.
+            tp.z              = tileZoomAt(mon->m_id, tp.id, t);
+            const CBox base   = tileBox(p.layout, i);
             if (tp.big) {
-                tp.box     = lerpBox(base, full, eBig);
-                tp.radius  = R * (1 - eBig);
-                tp.shadowA = 0.45F * decor;
-                tp.frameA  = tp.active ? decor : 0;
-                tp.wallA   = 1;
-                bigIdx     = i;
+                // A commit's target leaves its zoom over the close as QML's Behavior does; the
+                // zoom fades with e, so the full output is exact at e = 1.
+                const double z = 1 + (tp.z - 1) * (1 - eBig);
+                tp.box         = scaledAbout(lerpBox(base, full, eBig), z);
+                tp.radius      = R * (1 - eBig) * static_cast<float>(z);
+                tp.shadowA     = 0.45F * decor;
+                tp.frameA      = tp.active ? decor : 0;
+                tp.wallA       = 1;
+                tp.z           = static_cast<float>(z);
+                // Its layers' live blur fades in with e (render.cpp): none in its slot, where
+                // every tile draws them without it, all of it at full screen, the desktop's own
+                // look (exact at e = 1, T5). No jump when the origin becomes a plain tile at OPEN
+                // or when a commit makes a small tile the big one.
+                tp.blurW       = eBig;
+                bigIdx         = i;
             } else {
-                float z = 1;
+                const float fade = bigRole ? decor : others; // the origin's decor fades in at OPEN
+                tp.box           = scaledAbout(base, tp.z);
+                tp.radius        = R * tp.z;
+                tp.shadowA       = 0.45F * fade;
+                tp.frameA        = tp.active ? fade : 0;
+                tp.wallA         = 0.9F;
+                // QML's z (Service.qml:1557): the zoomed tile (highlighted, not active) above
+                // the others at 0, which keep their index order (also one shrinking back).
                 if (tp.selected && !tp.active)
-                    z = g->selZoom.value(t);
-                else if (prevHere && tp.id == g->selPrev.workspace && !tp.active)
-                    z = g->selPrevZoom.value(t);
-                tp.box     = scaledAbout(base, z);
-                tp.radius  = R * z;
-                tp.shadowA = 0.45F * others;
-                tp.frameA  = tp.active ? others : 0;
-                tp.wallA   = 0.9F;
-                if (tp.selected)
-                    selIdx = i;
-                else if (prevHere && tp.id == g->selPrev.workspace)
-                    prevIdx = i;
+                    zoomIdx = i;
             }
             tp.grey          = grey;
             tp.liveWallpaper = tp.active && !switched;
@@ -245,17 +259,16 @@ OMASPACES_NS {
             }
         }
 
+        // QML's z (Service.qml:1557): big 10, zoomed 1, the rest 0 in index order. The big tile
+        // exists only while OPENING and CLOSING.
         const auto push = [&](int i) {
             if (i >= 0 && !covered[i])
                 p.order.push_back(tiles[i]);
         };
         for (int i = 0; i < b.n; ++i)
-            if (i != bigIdx && i != selIdx && i != prevIdx)
+            if (i != bigIdx && i != zoomIdx)
                 push(i);
-        if (prevIdx != bigIdx)
-            push(prevIdx);
-        if (selIdx != bigIdx)
-            push(selIdx);
+        push(zoomIdx);
         push(bigIdx);
         p.empty = p.order.empty();
     }

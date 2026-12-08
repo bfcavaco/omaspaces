@@ -452,6 +452,18 @@ OMASPACES_NS {
             m_fullJobs.clear();
             m_fullWanted.clear();
         } catch (...) {}
+        try {
+            for (auto& [mon, d] : m_fullPix)
+                freePixels(d);
+            m_fullPix.clear();
+        } catch (...) {}
+    }
+
+    void CAssets::freePixels(std::deque<SFullPixel>& d) noexcept {
+        for (auto& p : d)
+            if (p.surface)
+                cairo_surface_destroy(p.surface);
+        d.clear();
     }
 
     void CAssets::releaseTextures() noexcept {
@@ -511,50 +523,120 @@ OMASPACES_NS {
         }
         if (r)
             apply(*r);
-        pickupFull();
+        const int later = pickupFull();
+        int       next  = -1;
         if (busy || fullBusy) {
             // A full-size decode is for the next frames (a cover): picked up within one 60 Hz frame.
-            if (m_pickupTimer)
-                m_pickupTimer->updateTimeout(std::chrono::milliseconds(fullBusy ? 16 : 50));
+            next = fullBusy ? 16 : 50;
         } else if (m_deferred) {
             const char* why = m_deferred;
             m_deferred      = nullptr;
-            request(why);
+            request(why); // picked up in 50 ms
+            next = 50;
         }
+        if (later >= 0) // a deferred full-size upload comes due
+            next = next < 0 ? later : std::min(next, later);
+        if (next >= 0 && m_pickupTimer)
+            m_pickupTimer->updateTimeout(std::chrono::milliseconds(std::max(next, 1)));
     }
 
-    void CAssets::pickupFull() {
+    int CAssets::pickupFull() {
         std::vector<SFullDone> done;
         {
             std::lock_guard lk(m_mutex);
             done.swap(m_fullDone);
         }
+        // Fresh decodes wait in m_fullPix, current or not: a tile selected again needs no decode.
         for (auto& d : done) {
-            const auto want = m_fullWanted.find(d.mon);
-            const bool current = want != m_fullWanted.end() && want->second == d.key;
             if (!d.error.empty())
                 logOnce(d.error.c_str(), d.error);
-            if (current && d.surface) { // createTexture needs the GL context: main thread only
-                if (auto tex = g_pHyprRenderer->createTexture(d.surface)) {
-                    m_full[d.mon] = SFullTex{d.key, d.id, std::move(tex)}; // the old one of this monitor goes
-                    ++m_fullUploads;
+            const auto want    = m_fullWanted.find(d.mon);
+            const bool current = want != m_fullWanted.end() && want->second.key == d.key;
+            if (!d.surface) {
+                if (current) { // failed: not asked for again until the file or the size changes
+                    want->second.failed = true;
+                    tlog("assets", "full mon={} ws={} uploaded=0 size={}x{} error=1", d.mon, d.id, d.key.w, d.key.h);
                 }
+                continue;
             }
-            if (d.surface) {
+            ++m_fullDecodes;
+            if (!current && g && g->state == EState::CLOSED) { // late: releaseIdle() dropped its request
                 cairo_surface_destroy(d.surface);
                 d.surface = nullptr;
+                continue;
             }
-            if (current) // uploaded, or failed: not asked for again until the file or the size changes
-                tlog("assets", "full mon={} uploaded={} size={}x{} error={}", d.mon, m_full.contains(d.mon) && m_full[d.mon].key == d.key ? 1 : 0, d.key.w, d.key.h,
-                     d.error.empty() ? 0 : 1);
-            if (current && m_full.contains(d.mon) && m_full[d.mon].key == d.key)
-                m_fullWanted.erase(want);
+            auto& px = m_fullPix[d.mon];
+            std::erase_if(px, [&](SFullPixel& p) {
+                if (p.key != d.key)
+                    return false;
+                cairo_surface_destroy(p.surface);
+                return true;
+            });
+            px.push_front(SFullPixel{d.key, d.id, d.surface});
+            d.surface = nullptr;
+            // The oldest go first, never the one the monitor's request waits for.
+            for (auto it = px.end(); px.size() > static_cast<size_t>(kFullPixKeep) && it != px.begin();) {
+                --it;
+                if (want != m_fullWanted.end() && it->key == want->second.key)
+                    continue;
+                cairo_surface_destroy(it->surface);
+                it = px.erase(it);
+            }
         }
-        if (!done.empty() && g && g->state != EState::CLOSED)
+
+        // Uploads that are due: the request has stood for kFullSettleMs while open, or a commit
+        // needs it. A deferred one never goes up while CLOSING or CLOSED: after a close without a
+        // commit nothing shows it, and the upload would land on the close's animation.
+        const auto now      = Time::steadyNow();
+        const bool openNow  = g && (g->state == EState::OPENING || g->state == EState::OPEN);
+        int        later    = -1;
+        bool       uploaded = false;
+        for (auto it = m_fullWanted.begin(); it != m_fullWanted.end();) {
+            SFullWant& w = it->second;
+            if (!w.now && !openNow) {
+                ++it;
+                continue;
+            }
+            auto       pt = m_fullPix.find(it->first);
+            auto       p  = pt == m_fullPix.end() ? std::deque<SFullPixel>::iterator{} :
+                                                    std::ranges::find_if(pt->second, [&](const SFullPixel& x) { return x.key == w.key; });
+            if (w.failed || pt == m_fullPix.end() || p == pt->second.end()) {
+                ++it;
+                continue;
+            }
+            if (now < w.uploadAt) {
+                const int ms = static_cast<int>(std::ceil(msBetween(now, w.uploadAt)));
+                later        = later < 0 ? ms : std::min(later, ms);
+                ++it;
+                continue;
+            }
+            const auto t0  = Time::steadyNow();
+            auto       tex = g_pHyprRenderer->createTexture(p->surface); // the GL context: main thread only
+            const auto us  = msBetween(t0, Time::steadyNow()) * 1000.F;
+            cairo_surface_destroy(p->surface);
+            pt->second.erase(p);
+            tlog("assets", "full mon={} ws={} uploaded={} size={}x{} upload_us={:.0f} waited_ms={:.1f} error=0", it->first, w.id, tex ? 1 : 0, w.key.w, w.key.h, us,
+                 msBetween(w.since, now));
+            if (!tex) {
+                w.failed = true;
+                ++it;
+                continue;
+            }
+            auto& lru = m_full[it->first];
+            std::erase_if(lru, [&](const SFullTex& x) { return x.key == w.key; });
+            lru.push_front(SFullTex{w.key, w.id, std::move(tex)});
+            while (lru.size() > static_cast<size_t>(kFullKeep))
+                lru.pop_back();
+            ++m_fullUploads;
+            uploaded = true;
+            it       = m_fullWanted.erase(it);
+        }
+        if (uploaded && g && g->state != EState::CLOSED)
             damageAll();
+        return later;
     }
 
-    void CAssets::wantFull(const PHLMONITOR& mon, WsNum id) {
+    void CAssets::wantFull(const PHLMONITOR& mon, WsNum id, bool now) {
         if (!mon)
             return;
         int pi = m_defaultPath;
@@ -564,25 +646,84 @@ OMASPACES_NS {
             return;
         const auto [w, h] = pixelSizeOf(mon, 1);
         SFullKey   key{m_paths[pi], m_mtimes[pi], w, h};
-        if (const auto it = m_full.find(mon->m_id); it != m_full.end() && it->second.key == key) {
-            it->second.id = id;
-            return; // there
+        const auto t = Time::steadyNow();
+        auto&      lru = m_full[mon->m_id];
+        if (const auto it = std::ranges::find_if(lru, [&](const SFullTex& x) { return x.key == key; }); it != lru.end()) {
+            it->id = id;
+            std::rotate(lru.begin(), it, it + 1); // most recently wanted first
+            m_fullWanted.erase(mon->m_id);        // an older request of this monitor is moot
+            {
+                std::lock_guard lk(m_mutex);
+                m_fullJobs.erase(mon->m_id);
+            }
+            ++m_fullReused;
+            tlog("assets", "full mon={} ws={} want={}x{} from=texture now={}", mon->m_id, id, w, h, now ? 1 : 0);
+            return;
         }
-        if (const auto it = m_fullWanted.find(mon->m_id); it != m_fullWanted.end() && it->second == key)
-            return; // on its way (or failed: asked again when the file or the size changes)
-        m_fullWanted[mon->m_id] = key;
+        const auto uploadAt = now ? t : t + std::chrono::milliseconds(kFullSettleMs);
+        if (const auto it = m_fullWanted.find(mon->m_id); it != m_fullWanted.end() && it->second.key == key) {
+            if (it->second.failed)
+                return; // asked again when the file or the size changes
+            it->second.id       = id;
+            it->second.uploadAt = uploadAt; // the request stands again from now
+            it->second.now      = now;
+        } else {
+            m_fullWanted[mon->m_id] = SFullWant{.key = key, .id = id, .since = t, .uploadAt = uploadAt, .now = now};
+            const auto& px          = m_fullPix[mon->m_id];
+            const bool  decoded     = std::ranges::any_of(px, [&](const SFullPixel& p) { return p.key == key; });
+            {
+                std::lock_guard lk(m_mutex);
+                if (decoded)
+                    m_fullJobs.erase(mon->m_id); // an older decode request of this monitor is moot
+                else
+                    m_fullJobs[mon->m_id] = {key, id}; // replaces an older request of this monitor
+            }
+            if (!decoded)
+                m_fullCv.notify_all();
+            tlog("assets", "full mon={} ws={} want={}x{} from={} now={}", mon->m_id, id, w, h, decoded ? "decoded" : "decode", now ? 1 : 0);
+        }
+        if (m_pickupTimer)
+            m_pickupTimer->updateTimeout(std::chrono::milliseconds(now ? 1 : 16));
+    }
+
+    bool CAssets::hasFull(WsNum id, const PHLMONITOR& mon) const {
+        if (!mon)
+            return false;
+        int pi = m_defaultPath;
+        if (const auto it = m_wsPath.find(id); it != m_wsPath.end())
+            pi = it->second;
+        if (pi < 0 || pi >= static_cast<int>(m_paths.size()))
+            return false;
+        const auto it = m_full.find(mon->m_id);
+        if (it == m_full.end())
+            return false;
+        const auto [fw, fh] = pixelSizeOf(mon, 1);
+        const SFullKey key{m_paths[pi], m_mtimes[pi], fw, fh};
+        return std::ranges::any_of(it->second, [&](const SFullTex& x) { return x.tex && x.key == key; });
+    }
+
+    void CAssets::releaseIdle() {
+        size_t freed = 0;
+        for (auto& [mon, d] : m_fullPix) {
+            freed += d.size();
+            freePixels(d);
+        }
+        m_fullPix.clear();
+        const size_t wanted = m_fullWanted.size(); // a commit's too: the close is over, the desktop draws itself
+        m_fullWanted.clear();
         {
             std::lock_guard lk(m_mutex);
-            m_fullJobs[mon->m_id] = {std::move(key), id}; // replaces an older request of this monitor
+            m_fullJobs.clear();
         }
-        m_fullCv.notify_all();
-        tlog("assets", "full mon={} ws={} want={}x{}", mon->m_id, id, w, h);
-        if (m_pickupTimer)
-            m_pickupTimer->updateTimeout(std::chrono::milliseconds(16));
+        tlog("assets", "full release decoded={} wanted={}", freed, wanted);
     }
 
     void CAssets::dropMonitor(MONITORID id) {
         m_full.erase(id);
+        if (const auto it = m_fullPix.find(id); it != m_fullPix.end()) {
+            freePixels(it->second);
+            m_fullPix.erase(it);
+        }
         m_fullWanted.erase(id);
         std::lock_guard lk(m_mutex);
         m_fullJobs.erase(id);
@@ -661,10 +802,12 @@ OMASPACES_NS {
         if (pi < 0 || pi >= static_cast<int>(m_paths.size()))
             return nullptr;
         if (full)
-            if (const auto it = m_full.find(mon->m_id); it != m_full.end() && it->second.tex) {
+            if (const auto it = m_full.find(mon->m_id); it != m_full.end() && !it->second.empty()) {
                 const auto [fw, fh] = pixelSizeOf(mon, 1);
-                if (it->second.key == SFullKey{m_paths[pi], m_mtimes[pi], fw, fh})
-                    return it->second.tex;
+                const SFullKey key{m_paths[pi], m_mtimes[pi], fw, fh};
+                for (const auto& f : it->second)
+                    if (f.tex && f.key == key)
+                        return f.tex;
             }
         const auto [w, h] = pixelSizeOf(mon, 4);
         const STex* any   = nullptr;
@@ -687,9 +830,13 @@ OMASPACES_NS {
         for (const auto& t : m_textures)
             std::format_to(std::back_inserter(out), "  texture path={} size={}x{}\n", t.path >= 0 && t.path < static_cast<int>(m_paths.size()) ? m_paths[t.path] : std::string{"?"}, t.w,
                            t.h);
-        std::format_to(std::back_inserter(out), "  full textures={} uploads={} wanted={}\n", m_full.size(), m_fullUploads, m_fullWanted.size());
-        for (const auto& [mon, f] : m_full)
-            std::format_to(std::back_inserter(out), "  full mon={} ws={} path={} size={}x{}\n", mon, f.id, f.key.path, f.key.w, f.key.h);
+        const size_t nFull = std::ranges::fold_left(m_full, size_t{0}, [](size_t n, const auto& kv) { return n + kv.second.size(); });
+        const size_t nPix  = std::ranges::fold_left(m_fullPix, size_t{0}, [](size_t n, const auto& kv) { return n + kv.second.size(); });
+        std::format_to(std::back_inserter(out), "  full textures={} uploads={} decodes={} reused={} wanted={} decoded_waiting={}\n", nFull, m_fullUploads, m_fullDecodes,
+                       m_fullReused, m_fullWanted.size(), nPix);
+        for (const auto& [mon, lru] : m_full)
+            for (const auto& f : lru)
+                std::format_to(std::back_inserter(out), "  full mon={} ws={} path={} size={}x{}\n", mon, f.id, f.key.path, f.key.w, f.key.h);
         return out;
     }
 

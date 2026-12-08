@@ -9,8 +9,8 @@ screenshots go to `~/.cache/`, never into the repository.
 | Path | What |
 |---|---|
 | `smoke.sh PLUGIN.so` | the per-build smoke test (design §11.4); `load.sh` runs it before the first live load of a new build id |
-| `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2): T1 ... T9, one after another |
-| `t1_latency.sh` ... `t8_perf.sh` | the acceptance tests T1 ... T8, each `PLUGIN.so [--quick\|--full]` |
+| `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2): T1 ... T10, one after another |
+| `t1_latency.sh` ... `t8_perf.sh`, `t10_smooth_live.sh` | the acceptance tests T1 ... T8 and T10, each `PLUGIN.so [--quick\|--full]` |
 | `t9_load.sh [--fake] [--real] [--symgate]` | T9: build, load and recovery of the current tree (`load.sh`, `unload.sh`, `symgate.sh`) |
 | `review_regress.sh PLUGIN.so` | the hardening review's findings that the harness can show (LT-01, LT-03, RR-01, RR-02, RR-03, RR-04, IN-01, IN-02, IN-06) and gap c of M1; one live-light instance, about 40 s |
 | `lib/acc.sh` | the code T1 ... T8 share (instance, scene, load, checks, report) |
@@ -98,8 +98,9 @@ are stopped); remove old ones by hand.
 | T4 `t4_double.sh` | R4 | m1, frozen | a second press at 0 ... 300 ms and triple presses: end state in time, screen equal to the reference (the open overview within 1 level on at most 8 px: the corner flake, `docs/status.md`), nothing drawn after CLOSED, e continuous | 2 / 20 runs per case |
 | T5 `t5_handover.sh` | R5, §9.4 | live-light, frozen | the last overview frame against the first plain frame (framecap), with and without a switch; the cover; no nested pre-blur; a moved workspace | 4-10 / 10-24 runs per case |
 | T6 `t6_input.sh` | R7, O8, O9, O21, O22 | live-light + bind stand-ins | stand-in binds while open, the overview's keys, no keys to clients, lone Alt, tile clicks per board, clicks that must not commit, titlebar buttons, pointer lock, grabbing popup, pointer leave, a button held across the open, drag and drop, follow_mouse 0, 1 and 2, screenshot, Socket2 events | first two and last tile / every tile |
-| T7 `t7_robust.sh` | §10 | live-light + a conflog | in CLOSED, OPENING, OPEN and CLOSING: an overlay layer, a window close, a workspace destroyed, a reload, a lock, an unload, an output removed; then clean state after each; wrong option types; seeded key and pointer fuzz; Hyprland exiting while open | fuzz 250+50 / 1000+200 steps |
+| T7 `t7_robust.sh` | §10 | live-light + a conflog | in CLOSED, OPENING, OPEN and CLOSING: an overlay layer, a window close, a workspace destroyed, two window opens under a fullscreen-matcher probe rule (exactly one FS-handler line per window), a reload, a lock, an unload, an output removed; then clean state after each; wrong option types; seeded key and pointer fuzz; Hyprland exiting while open | fuzz 250+50 / 1000+200 steps |
 | T8 `t8_perf.sh` | R6 | live + foot windows: 3 per workspace on 11-17, 21-27, 31-37 | backdrop_blur 1 and 2: the plugin's draw CPU (judged), intervals, mosaic pacing, summed render time, GPU (RELATIVE) | 5 cycles + 4 s / 20 cycles + 10 s |
+| T10 `t10_smooth_live.sh` | R1, Round A | live-light, Omasense stand-ins redrawing every frame (blurred) | open, single arrows, key repeat, a close with a switch (settled and fast), an arrow 150/200/250 ms into the open, a switch while open (framecap): intervals over 1.5 refreshes, Mesa driver-thread and main-thread CPU per presented output frame (`/proc`), key wait, the selection zoom's first-frame progress and frames to settle, per-tile zoom continuity, QML z order, the first CLOSING frame's e, the target's full-size wallpaper in time, the origin's overlap with the zooming tile (judged only when the arrow came on time), the old origin still after the switch, the CLOSING intervals on their own, the full-size upload of a commit 120 ms after its select (reported); timing and CPU checks RELATIVE on a host seen contended (sampled every 0.25 s); a gate only on an idle host (load it cannot see, such as the GPU, slows every state alike), so accept.sh runs it up to three times and the first passing run counts | one pass / three passes |
 | T9 `t9_load.sh` | §11.2 T9 | fake worlds; instance `scripts` | every branch of `load.sh` and `unload.sh` (the crash-loop guard's verdicts: our build, another plugin, Hyprland only, once and twice), real loads and unloads in a nested instance, 20 successive ids, each build's own unload counts (nothing left registered), `symgate.sh` | fake + symgate / all |
 
 Each script's header lists its checks and evidence files in detail.
@@ -244,4 +245,7 @@ The failing checks are the build's; each failed in both runs:
   depends on timing whether the tile is still drawn): when a window of a drawn
   tile closes while the overview is visible, Hyprland logs 8-16 times
   "CFullscreenController::isFullscreen ... doesn't have FS handler assinged.
-  This should never happen" (none while closed).
+  This should never happen" (8 per animation tick between the client's unmap
+  and its destroy, from the wobble's shouldEnable() on a window that no longer
+  has a workspace: Hyprland's own, also with the overview closed and without
+  the plugin, as in some of T8's teardown closes; see `src/render.hpp`).

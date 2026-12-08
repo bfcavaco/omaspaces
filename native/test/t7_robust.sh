@@ -9,6 +9,15 @@
 #              open works again once it is gone
 #   winclose   a window of tile 11 closes (a second window on the active workspace 11)
 #   wsdestroy  the only window of workspace 16 closes, so 16 is destroyed
+#   winopen    a foot (t7-opena) on 35 and a conflog (t7-openh) on 33 open under a probe rule,
+#              t7-fsprobe (match fullscreen = false, added at runtime): Hyprland reads a new
+#              window's rules early, at its first commit, before it has a workspace, and a
+#              fullscreen matcher then logs "window ... doesn't have FS handler assinged" (an ERR
+#              of Hyprland's own, harmless; fserr.md). The probe reaches that matcher for every
+#              window, so exactly 2 such lines are wanted (one per window: the overview's state
+#              changes nothing) and no other error; the rule is disabled before the windows close
+#              (in CLOSED; the FS-handler lines of their fade-out are reported, not judged: a
+#              known intermittent line with every build) and focus goes back to t7-clog
 #   reload     a config reload
 #   lock       lockclient locks for 3 s and "a", "b", "c" are typed: the keys reach the lock
 #              surface, the state is CLOSED while locked, no pump, draw or post while locked, and
@@ -37,6 +46,8 @@ extra=$(acc_extra t7 <<'LUA'
 hl.window_rule({ name = "t7-clog", match = { class = "^t7-clog$" }, workspace = "35" })
 hl.window_rule({ name = "t7-ws16", match = { class = "^t7-ws16$" }, workspace = "16 silent" })
 hl.window_rule({ name = "t7-win11", match = { class = "^t7-win11$" }, workspace = "11 silent" })
+hl.window_rule({ name = "t7-opena", match = { class = "^t7-opena$" }, workspace = "35" })
+hl.window_rule({ name = "t7-openh", match = { class = "^t7-openh$" }, workspace = "33 silent" })
 LUA
 )
 acc_scene live-light "$extra"
@@ -149,6 +160,32 @@ for S in CLOSED OPENING OPEN CLOSING; do
   gone=$(hc -j workspaces | python3 -c 'import json,sys; print(int(not any(w.get("id") == 16 for w in json.load(sys.stdin))))')
   finish
   restored "$S-wsdestroy" "$mark" "$t0" "$([[ $gone == 1 ]]; echo $?)" "workspace 16 destroyed in $S: $gone (state then $s1)"
+
+  # winopen: two new windows under the probe rule (exactly one FS-handler line each)
+  base; mark=$(acc_logmark); t0=$(acc_now)
+  hc eval 'hl.window_rule({ name = "t7-fsprobe", match = { fullscreen = false }, suppress_event = "maximize" })' > /dev/null
+  goto "$S"
+  client "opena$S" foot --app-id=t7-opena "${QUIET[@]}" t7-opena
+  client "openh$S" "$T/conflog" --app-id t7-openh --log "$EV/openh-$S.log" --no-frame-log
+  wa=$(acc_wait_class t7-opena 10); wh=$(acc_wait_class t7-openh 10)
+  sleep 0.4; s1=$(acc_state)
+  fs=$(tail -n +$((mark + 1)) "$LOGS/hyprland.stdout.log" 2>/dev/null | grep -ac "have FS handler")
+  errs=$(acc_logerrs "$mark"); nerr=${errs%%$'\t'*}
+  hc eval 'hl.window_rule({ name = "t7-fsprobe", match = { fullscreen = false }, suppress_event = "maximize", enabled = false })' > /dev/null
+  finish
+  # The closes come after finish, in CLOSED: a closing window there can log the same FS-handler
+  # line from its fade-out (with 57f6883e9865 too, intermittently; fserr.md review, a separate
+  # follow-up). Counted and reported here, not judged: the clean-state check starts after them.
+  mark2=$(acc_logmark)
+  client_stop "opena$S"; client_stop "openh$S"; wait_gone t7-opena; wait_gone t7-openh
+  sleep 0.8
+  fsc=$(tail -n +$((mark2 + 1)) "$LOGS/hyprland.stdout.log" 2>/dev/null | grep -ac "have FS handler")
+  mark2=$(acc_logmark)
+  caddr=$(acc_wait_class t7-clog 2)
+  hc dispatch "hl.dsp.focus({ window = \"address:$caddr\" })" > /dev/null
+  sleep 0.3; aw=$(acc_activewin)
+  restored "$S-winopen" "$mark2" "$t0" "$([[ -n $wa && -n $wh && $fs == 2 && $nerr == 2 && $aw == t7-clog ]]; echo $?)" \
+    "a foot on 35 and a conflog on 33 opened in $S (state then $s1) under t7-fsprobe: $fs FS-handler line(s) (want 2, one per window), $nerr new error line(s) in all (want 2: ${errs#*$'\t'}); focus then on $aw (want t7-clog); closing them then: $fsc FS-handler line(s) (not judged)"
 
   # reload
   base; mark=$(acc_logmark); t0=$(acc_now)

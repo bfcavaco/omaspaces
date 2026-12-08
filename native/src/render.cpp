@@ -1,5 +1,7 @@
 #include "render.hpp"
 #include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
+#include <hyprland/src/desktop/rule/layerRule/LayerRuleApplicator.hpp>
+#include <hyprland/src/render/pass/SurfacePassElement.hpp>
 #include "access.hpp"
 #include "state.hpp"
 #include "guard.hpp"
@@ -34,6 +36,10 @@ OMASPACES_NS {
     template struct SCursorShapeAccess<&Pointer::Cursor::CShapeOverrideController::m_overrideShape>;
 
     namespace {
+        Render::CRenderPass& currentPassOf(Render::CRenderContext& ctx) {
+            return ctx.m_currentPass ? *ctx.m_currentPass : ctx.m_pass; // as IHyprRenderer::addPassElement
+        }
+
         int countIn(Render::CRenderPass& pass) {
             int n = 0;
             for (const auto& d : pass.*passElementsMember(SPassElementsTag{}))
@@ -48,6 +54,111 @@ OMASPACES_NS {
         if (ctx.m_currentPass && ctx.m_currentPass != &ctx.m_pass)
             n += countIn(*ctx.m_currentPass);
         return n;
+    }
+
+    namespace {
+        // Debug only (debug_timing): the elements of the frame's pass that will blur live (what
+        // the driver thread and the GPU pay for, §7.6), counted at RENDER_LAST_MOMENT, when the
+        // top layers and the cursor are in. Read-only, same access as above.
+        int countLiveBlurs(Render::CRenderContext& ctx) {
+            int  n     = 0;
+            auto count = [&](Render::CRenderPass& pass) {
+                for (const auto& d : pass.*passElementsMember(SPassElementsTag{}))
+                    if (d.element && d.element->needsLiveBlur(ctx))
+                        ++n;
+            };
+            count(ctx.m_pass);
+            if (ctx.m_currentPass && ctx.m_currentPass != &ctx.m_pass)
+                count(*ctx.m_currentPass);
+            return n;
+        }
+
+        size_t passSize(Render::CRenderContext& ctx) {
+            return (currentPassOf(ctx).*passElementsMember(SPassElementsTag{})).size();
+        }
+
+        // The big tile while it grows or shrinks: its layers' live blur weighed by w (0..1). On
+        // the surface elements our own layer call added (from index FROM on), never on others:
+        // fadeAlpha takes w and alpha is divided by w, so the surface itself keeps the alpha it
+        // had (ALPHA = alpha * fadeAlpha), while Hyprland passes fadeAlpha on as the blur strength
+        // (blurA, ElementRenderer.cpp:343): Kawase scales the blur radius by it (Kawase.cpp:177)
+        // and the backdrop is drawn at blurA times its alpha (OpenGL.cpp:1955). So the radius and
+        // the backdrop's alpha both grow with w, as in Hyprland's own fades; continuous, and
+        // exact at w = 1.
+        int weighBlur(Render::CRenderContext& ctx, size_t from, float w) {
+            auto& els = currentPassOf(ctx).*passElementsMember(SPassElementsTag{});
+            int   n   = 0;
+            for (size_t i = from; i < els.size(); ++i) {
+                auto& d = els[i];
+                if (!d.element || d.element->type() != EK_SURFACE)
+                    continue;
+                auto& data = static_cast<CSurfacePassElement*>(d.element.get())->m_data;
+                if (!data.blur || data.fadeAlpha <= 0 || (data.texture && data.texture->m_opaque && data.alpha * data.fadeAlpha >= 1))
+                    continue; // an opaque surface at full alpha never blurs (SurfacePassElement.cpp:87)
+                data.alpha /= w; // ALPHA = alpha * fadeAlpha stays; blurA = fadeAlpha takes w
+                data.fadeAlpha *= w;
+                ++n;
+            }
+            return n;
+        }
+    }
+
+    // ---------------------------------------------------------------- layer blur off (§7.6)
+
+    namespace {
+        // Turns the blur rule of mon's layer surfaces of one layer (0 background, 1 bottom) off
+        // at the setprop level, the slot's content saved into OUT. shouldBlur() reads the rule
+        // (LayerSurface.cpp:520-530) and renderLayer() reads shouldBlur() once per call
+        // (Renderer.cpp:1047), so the elements a call adds while it is off draw without live
+        // blur; nothing else reads it during a render (LayerFadeout reads it at an unmap). A
+        // surface with ext-background-effect is not ruled by it and keeps its blur.
+        void blurOff(const PHLMONITOR& mon, int layer, std::vector<SBlurSaved>& out) {
+            for (const auto& ref : mon->m_layerSurfaceLayers[layer]) {
+                const auto ls = ref.lock();
+                if (!ls || !ls->m_ruleApplicator)
+                    continue;
+                auto& v = ls->m_ruleApplicator->blur();
+                if (!v.valueOrDefault())
+                    continue; // not blurred: nothing to take back
+                std::optional<bool> prev;
+                if (v.hasValue() && v.getPriority() == Desktop::Types::PRIORITY_SET_PROP)
+                    prev = v.value();
+                v.set(false, Desktop::Types::PRIORITY_SET_PROP);
+                out.push_back(SBlurSaved{.ls = ls, .setProp = prev});
+                ++g->blurOffs;
+            }
+        }
+
+        // Puts every saved slot back as it was, in reverse order (a surface saved twice ends
+        // with its first, original content).
+        void blurRestore(std::vector<SBlurSaved>& saved) noexcept {
+            try {
+                for (auto it = saved.rbegin(); it != saved.rend(); ++it)
+                    if (const auto ls = it->ls.lock(); ls && ls->m_ruleApplicator)
+                        ls->m_ruleApplicator->blur().matchOptional(it->setProp, Desktop::Types::PRIORITY_SET_PROP);
+            } catch (...) { g->broken = true; }
+            saved.clear();
+        }
+
+        // Around one of our layer calls in a tile: the layer's blur off, back when it ends.
+        class CBlurOffScope {
+          public:
+            CBlurOffScope(const PHLMONITOR& mon, int layer, bool on) {
+                if (on)
+                    blurOff(mon, layer, m_saved);
+            }
+            ~CBlurOffScope() {
+                blurRestore(m_saved);
+            }
+            CBlurOffScope(const CBlurOffScope&)            = delete;
+            CBlurOffScope& operator=(const CBlurOffScope&) = delete;
+            size_t count() const {
+                return m_saved.size();
+            }
+
+          private:
+            std::vector<SBlurSaved> m_saved;
+        };
     }
 
     namespace {
@@ -107,15 +218,29 @@ OMASPACES_NS {
                                tp.shadowA, 0, CBox{});
             addRect(ctx, mon, tp.box, th.bg, tp.radius);
 
+            // Layers 0 and 1 in a small tile draw without their live blur (§7.6, §8.5): each
+            // blurred surface would blur the whole screen behind it again at full size (about 1.2
+            // ms of GPU and of driver-thread CPU each per output frame with blur 12 x 4; 5-6
+            // tiles per output halved the frame rate on 3 outputs), and what it frosts is the
+            // scrim and the neighbours behind the tile, not the tile's own wallpaper. The big
+            // tile keeps it, weighed by tp.blurW (e): its cards frost in as it grows and out as
+            // it shrinks, so the desktop it becomes (or comes from) is exact (T5) and nothing
+            // jumps where it turns into a small tile. Below 1 % the blur is not drawn at all.
+            const bool unblur = !tp.big || tp.blurW < 0.01F;
+
             // 5. wallpaper: a texture, except the monitor's active tile, which shows the live layer 0
             if (!tp.liveWallpaper) {
                 if (const auto tex = g->assets.wallpaper(tp.id, mon, tp.big && tp.box.w * 2 >= W))
                     addTexture(ctx, mon, tex, tp.box, tp.wallA, tp.radius, tp.box);
             } else {
                 {
-                    CTileHint    hint(ctx, B, S);
-                    CNestedScope nested(ctx, mon);
+                    CTileHint     hint(ctx, B, S);
+                    CNestedScope  nested(ctx, mon);
+                    CBlurOffScope off(mon, 0, unblur);
+                    const size_t  before = passSize(ctx);
                     addLayers(ctx, mon, 0, f.now);
+                    if (!unblur && tp.blurW < 1)
+                        weighBlur(ctx, before, tp.blurW);
                 }
                 if (tp.liveWallDim > 0.002F)
                     addRect(ctx, mon, tp.box, th.bg.modifyA(tp.liveWallDim), tp.radius);
@@ -123,9 +248,13 @@ OMASPACES_NS {
 
             // 6. this monitor's bottom layer (Omasense cards), live in every tile
             {
-                CTileHint    hint(ctx, B, S);
-                CNestedScope nested(ctx, mon);
+                CTileHint     hint(ctx, B, S);
+                CNestedScope  nested(ctx, mon);
+                CBlurOffScope off(mon, 1, unblur);
+                const size_t  before = passSize(ctx);
                 addLayers(ctx, mon, 1, f.now);
+                if (!unblur && tp.blurW < 1)
+                    weighBlur(ctx, before, tp.blurW);
             }
 
             // 7. the windows; renderAllClientsForWorkspace pushes its own TRANSLATE/SCALE hint (F6),
@@ -183,9 +312,26 @@ OMASPACES_NS {
                 const int pbAfter = countPreBlurs(ctx);
                 if (pbAfter > pbBefore)
                     g->nestedPreBlurs += pbAfter - pbBefore;
-                tlog("draw", "mon={} stage={} ctx_snap={} ctx_cap={} e={:.5f} tiles={} drawn={} culled={} scrim={} preblur_before={} preblur_after={} cpu_us={:.1f}",
+                // Per tile, for the tests (T10): the draw order (QML's z), every zoom that is not
+                // 1, the big tile's blur weight.
+                std::string order, zs;
+                float       blurW   = -1;
+                int         bigFull = -1; // the big tile's wallpaper: 1 full-size texture, 0 quarter-size, -1 live or none
+                for (const STilePlan& tp : p.order) {
+                    std::format_to(std::back_inserter(order), "{}{}{}", order.empty() ? "" : ",", tp.id, tp.big ? "b" : (tp.active ? "a" : ""));
+                    if (std::abs(tp.z - 1.F) > 1e-5F)
+                        std::format_to(std::back_inserter(zs), "{}{}:{:.5f}", zs.empty() ? "" : ",", tp.id, tp.z);
+                    if (tp.big) {
+                        blurW = tp.blurW;
+                        if (!tp.liveWallpaper && tp.box.w * 2 >= mon->m_size.x)
+                            bigFull = g->assets.hasFull(tp.id, mon) ? 1 : 0;
+                    }
+                }
+                tlog("draw", "mon={} stage={} ctx_snap={} ctx_cap={} e={:.5f} tiles={} drawn={} culled={} scrim={} preblur_before={} preblur_after={} cpu_us={:.1f} "
+                             "render={} t={} sel={} order={} zs={} blur_w={:.3f} desk_off={} big_full={}",
                      mon->m_id, stage == RENDER_POST_WINDOWS ? "POST_WINDOWS" : "LAST_MOMENT", ctx.m_renderingSnapshot ? 1 : 0, ctx.m_renderingCapture ? 1 : 0, p.e,
-                     p.tiles, p.order.size(), p.culled, p.scrimCovered ? 0 : 1, pbBefore, pbAfter, msBetween(cpu0, Time::steadyNow()) * 1000.F);
+                     p.tiles, p.order.size(), p.culled, p.scrimCovered ? 0 : 1, pbBefore, pbAfter, msBetween(cpu0, Time::steadyNow()) * 1000.F, f.renders, ns(f.t),
+                     g->sel.shown && g->sel.monitor == mon->m_id ? static_cast<int64_t>(g->sel.workspace) : -1, order, zs.empty() ? "-" : zs, blurW, f.deskOffs, bigFull);
             }
             return true;
         }
@@ -214,6 +360,7 @@ OMASPACES_NS {
                     attachMonitor(ev.monitor);
                 switch (ev.stage) {
                     case RENDER_BEGIN: {
+                        blurRestore(f.deskBlurOff); // a render that never reached its restore (none known)
                         const auto now = Time::steadyNow();
                         const bool ctx = ev.context.has_value();
                         const bool snap = ctx && ev.context->get().m_renderingSnapshot;
@@ -222,11 +369,34 @@ OMASPACES_NS {
                         f.t             = predictPresent(f, ev.monitor, now);
                         f.drawn         = false;
                         f.main          = ctx && !snap && !cap; // the watchdog counts main renders only
+                        f.deskOffs      = 0;
                         ++f.renders;
                         const bool closed = g->state == EState::CLOSED;
                         if (!closed && f.main)
                             ++g->framesSinceOpen;
                         tick(f.t);
+                        // The desktop's own layers 0 and 1, drawn before our tiles, lie under the
+                        // scrim (or the big tile): their live blur only costs (§7.6). Their blur
+                        // rule is off from here until POST_WINDOWS, after Hyprland's layer calls;
+                        // only for a render we draw over (the same test as drawMonitor). Not while
+                        // the big tile covers the output (the open's first frame, the close's last
+                        // ones and the cover): a pre-blur made in a render without their blur
+                        // (translucent windows, the xray scrim) would show in the big tile's
+                        // windows, so the next covered render makes it again from the blurred
+                        // layers and the handover stays exact (T5).
+                        if (ctx && !snap && g->state != EState::CLOSED && !locked() && !ev.monitor->isMirror()) {
+                            planFrame(ev.monitor, f, f.t);
+                            if (!f.plan.empty && !f.plan.scrimCovered) {
+                                blurOff(ev.monitor, 0, f.deskBlurOff);
+                                blurOff(ev.monitor, 1, f.deskBlurOff);
+                                f.deskOffs = static_cast<int>(f.deskBlurOff.size());
+                                if (!f.deskBlurOff.empty()) {
+                                    g->deskUnblurred = true;
+                                    f.preBlurStale   = true;
+                                }
+                            } else if (!f.plan.empty && std::exchange(f.preBlurStale, false))
+                                ev.monitor->m_blurFBDirty = true;
+                        }
                         if (!closed || g->state != EState::CLOSED || now - g->closedAt < std::chrono::seconds(1))
                             tlog("begin", "mon={} render={} ctx={} snap={} cap={} t={} lead_ms={:.3f} state={} e={:.5f}", ev.monitor->m_id, f.renders, ctx ? 1 : 0,
                                  snap ? 1 : 0, cap ? 1 : 0, ns(f.t), msBetween(now, f.t), stateName(g->state), g->state == EState::CLOSED ? 1.F : g->zoom.value(f.t));
@@ -234,6 +404,10 @@ OMASPACES_NS {
                     }
                     case RENDER_POST_WINDOWS:
                     case RENDER_LAST_MOMENT: {
+                        blurRestore(f.deskBlurOff); // Hyprland's layer calls of this render are done
+                        if (ev.stage == RENDER_LAST_MOMENT && ev.context && timingBuffer() &&
+                            (g->state != EState::CLOSED || Time::steadyNow() - g->closedAt < std::chrono::seconds(1)))
+                            tlog("blurs", "mon={} render={} live={} state={}", ev.monitor->m_id, f.renders, countLiveBlurs(ev.context->get()), stateName(g->state));
                         if (!ev.context || f.drawn)
                             break;
                         f.drawn = true; // the stage fired (watchdog), drawn or not
@@ -254,6 +428,7 @@ OMASPACES_NS {
                         break;
                     }
                     case RENDER_POST: {
+                        blurRestore(f.deskBlurOff);
                         if (g->state == EState::CLOSED || locked())
                             break;
                         if (f.main)
@@ -327,6 +502,26 @@ OMASPACES_NS {
             } catch (...) {}
         }
 
+        void releaseBlurOffs() noexcept {
+            try {
+                for (auto& [id, f] : g->frames)
+                    blurRestore(f.deskBlurOff);
+            } catch (...) {}
+        }
+
+        void blurBack() noexcept {
+            try {
+                if (!std::exchange(g->deskUnblurred, false))
+                    return;
+                // A pre-blur that ran during the overview (a layer 0/1 commit made it dirty)
+                // holds the desktop's layers without their blur; the next render makes it again.
+                for (const auto& m : State::monitorState()->monitors())
+                    if (m)
+                        m->m_blurFBDirty = true;
+                tlog("blurback", "monitors={}", State::monitorState()->monitors().size());
+            } catch (...) {}
+        }
+
         void attachMonitor(const PHLMONITOR& mon) {
             if (!g || !mon)
                 return;
@@ -343,15 +538,18 @@ OMASPACES_NS {
         void detachMonitor(const PHLMONITOR& mon) {
             if (!g || !mon)
                 return;
+            if (const auto it = g->frames.find(mon->m_id); it != g->frames.end())
+                blurRestore(it->second.deskBlurOff);
             onMonitorRemoved(mon); // drops the frame data (its presented listener too)
             g->assets.dropMonitor(mon->m_id);
         }
 
         std::string dump() {
             std::string out = std::format("state={} serial={} broken={} e_now={:.5f} toggles={} draws={} nested_preblurs={} culled={} closed_pending={} announced={} "
-                                          "cursor_redraws={}\n",
+                                          "cursor_redraws={} blur_offs={} blur_held={}\n",
                                           stateName(g->state), g->serial, g->broken ? 1 : 0, g->state == EState::CLOSED ? 1.F : g->zoom.value(Time::steadyNow()),
-                                          g->toggles, g->draws, g->nestedPreBlurs, g->culledTiles, g->closedPending ? 1 : 0, g->announced ? 1 : 0, g->cursorRedraws);
+                                          g->toggles, g->draws, g->nestedPreBlurs, g->culledTiles, g->closedPending ? 1 : 0, g->announced ? 1 : 0, g->cursorRedraws,
+                                          g->blurOffs, std::ranges::fold_left(g->frames, size_t{0}, [](size_t n, const auto& kv) { return n + kv.second.deskBlurOff.size(); }));
             const std::string& shape = (*Pointer::Cursor::overrideController).*cursorShapeMember(SCursorShapeTag{});
             std::format_to(std::back_inserter(out), "selection mon={} ws={} index={} shown={} cursor_override={}\n", g->sel.monitor, g->sel.workspace, g->sel.lastIndex,
                            g->sel.shown ? 1 : 0, shape.empty() ? std::string{"-"} : shape);
@@ -379,8 +577,8 @@ OMASPACES_NS {
                 const auto& p = it->second.plan;
                 std::format_to(std::back_inserter(out), "  last_plan e={:.5f} drawn={} culled={} scrim={}\n", p.e, p.order.size(), p.culled, p.scrimCovered ? 0 : 1);
                 for (const auto& tp : p.order)
-                    std::format_to(std::back_inserter(out), "  drawn ws={} big={} box={:.1f},{:.1f},{:.1f},{:.1f} r={:.1f} shadow={:.2f} frame={:.2f} grey={:.2f} live_wall={}\n", tp.id,
-                                   tp.big ? 1 : 0, tp.box.x, tp.box.y, tp.box.w, tp.box.h, tp.radius, tp.shadowA, tp.frameA, tp.grey, tp.liveWallpaper ? 1 : 0);
+                    std::format_to(std::back_inserter(out), "  drawn ws={} big={} box={:.1f},{:.1f},{:.1f},{:.1f} r={:.1f} shadow={:.2f} frame={:.2f} grey={:.2f} live_wall={} z={:.4f}\n", tp.id,
+                                   tp.big ? 1 : 0, tp.box.x, tp.box.y, tp.box.w, tp.box.h, tp.radius, tp.shadowA, tp.frameA, tp.grey, tp.liveWallpaper ? 1 : 0, tp.z);
             }
             return out;
         }

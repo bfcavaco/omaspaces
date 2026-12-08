@@ -38,7 +38,9 @@ OMASPACES_NS {
         int             index = 0;
         float           radius = 0, shadowA = 0, frameA = 0, grey = 0, wallA = 0.9F;
         float           liveWallDim = 0; // bg rect over the live wallpaper: the 0.9 wallpaper alpha of small tiles
-        bool            big = false, active = false, selected = false, liveWallpaper = false;
+        float           z = 1;           // the tile's zoom as drawn (1.09 selected, OutBack in between)
+        float           blurW = 0;       // big tile: the weight of its layers' live blur, e (render.cpp); small tiles: none
+        bool            big = false, active = false, selected = false, liveWallpaper = false; // big: the origin or target while OPENING or CLOSING
     };
 
     struct SFramePlan {
@@ -46,7 +48,7 @@ OMASPACES_NS {
         int                    culled = 0, tiles = 0;
         float                  e = 1, R = 0;
         SLayout                layout;
-        std::vector<STilePlan> order; // plain tiles by index, then the previous and current selection, then the big tile
+        std::vector<STilePlan> order; // plain tiles by index, then the zoomed selection, then the big tile (QML's z)
     };
 
     inline constexpr double kShadowPad    = 48; // blur radius of the tile shadow (Service.qml)
