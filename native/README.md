@@ -8,10 +8,11 @@ playing, hidden workspaces included, while the overview is open), there are no
 screenshots to wait for, and the zoom is a pure function of time anchored to the
 key press, so a quick double Alt+Up leaves nothing behind.
 
-Status: **M1, integrated (stage 3)**, tested only in the nested harness, never in the
-live session yet. What works, the numbers measured, what is missing for M1 and the
-T1-T9 acceptance tests, and the answers to the design's open questions O1-O26 are in
-[`docs/status.md`](docs/status.md). Stage 1: live mosaic on every monitor,
+Status: **M1, accepted in the nested harness** (build `57f6883e9865`: T1-T9 with the
+full counts, no failure), never run in the live session yet. What works, the numbers
+measured, what only real page flips can judge, and the answers to the design's open
+questions O1-O26 are in [`docs/status.md`](docs/status.md). The first live trial,
+only after the user's OK, follows [`docs/live-trial.md`](docs/live-trial.md). Stage 1: live mosaic on every monitor,
 time-anchored zoom with reversals, scrim with blur, wallpaper textures, live layers,
 shadows, the active frame, culling, the drawn-or-cancel watchdog. Stage 2:
 
@@ -48,6 +49,7 @@ after the user's OK.
 | `load.sh` | loads the build into the running Hyprland at login, after the crash-loop guard, the kill switch, the staleness gates and the smoke test (see Recovery and its header) |
 | `unload.sh` | unloads the loaded build at once (rollback); Alt+Up then falls back to QML |
 | `docs/status.md` | what works, the measured numbers, what is missing, O1-O26, how to run the tests |
+| `docs/live-trial.md` | the runbook for the first live trial: preconditions, load, the runtime bind, measurements on real page flips, rollback, after a crash |
 | `src/main.cpp` | entry points, API-hash and `dladdr` checks, listeners, the unload order |
 | `src/guard.*` | `guarded()` (no exception crosses into Hyprland or Lua), logging, the state folder, the timing log |
 | `src/state.*` | the single heap state `g`, the state machine (CLOSED, OPENING, OPEN, CLOSING, CANCELLED), the watchdog |

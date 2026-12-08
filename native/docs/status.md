@@ -1,36 +1,41 @@
 # Omaspaces native: status after M1 in the harness
 
-State on 2026-12-08, build `57f6883e9865` (the sources of commit 76d5627, the
-hardening round: see "Hardening round" below). The numbers under "Measured
-numbers" and "Regression run of the integration" were measured on the build
-before it, `fcead38d6c1d`, and are kept as they were; the acceptance runs, the
-hardening checks and T9 ran on `57f6883e9865`. Hyprland 0.57.2 on aarch64
-(Asahi, GLES).
+State on 2026-12-08, build `57f6883e9865`: the sources of commit 76d5627 (the
+hardening round), unchanged since; later commits change docs and tests only.
+Every number here was measured on this build unless a line names another. The
+numbers of the build before it, `fcead38d6c1d`, are in this file's history
+(commit 27ed524). Hyprland 0.57.2 on aarch64 (Asahi, GLES).
 
 Everything below was measured in the nested test harness: a headless sway host,
 a nested Hyprland, and outputs NESTED-1..3 at 2560x1440 @ 59.951 Hz. Nothing has
-run in the live session yet. Loading a build there needs the user's OK (design
-§15.2-15.4).
+run in the live session yet. The runbook for the first live trial is
+`docs/live-trial.md`. It runs only after the user's OK (design §15.2-15.4).
 
 In short:
 
-- **What works.** The M1 overview works end to end in the harness:
-  - a live mosaic on every monitor, with a zoom anchored to the key's time;
-  - double and triple presses leave no ghosts (0 differing pixels);
-  - hidden workspaces stay live at 60 fps while the overview is open;
-  - every bind keeps working while it is open;
-  - lock, unload and output changes are handled safely;
-  - `load.sh`, `unload.sh`, the smoke test and T9 pass.
-- **What is not known yet.** Absolute timing. In the harness a frame's
-  "presented" time is its commit, not a vblank. Latency and smoothness numbers
-  here are relative. T1 and T8 still need the second-VT run (§15.2).
-- **Hardening.** Every confirmed finding of the review of `fcead38d6c1d` and
-  every plugin defect the acceptance tests found is fixed, each with a check
-  where the harness can show it (`test/review_regress.sh`, T5-T7, T9).
-- **What is missing for M1 acceptance:**
-  - T1, T2 and T8 can only be judged relatively in the harness (no real vblank,
-    no GPU time): they need the second-VT run (§15.2);
-  - `accept.sh --full` was last run on `fcead38d6c1d`; this build ran `--quick`.
+- **M1 acceptance: pass in the harness.** On `57f6883e9865`:
+  - `accept.sh --full`, T1-T9 with the counts of design §11.2: 222 checks pass,
+    0 fail, 21 relative (18 min);
+  - the smoke test (12 checks), T9 on its own (75 of 75) and the hardening
+    checks (`review_regress.sh`, 11 of 11) pass;
+  - every must-pass question the harness can judge passes: O1, O3, O5 (mpv,
+    foot), O9, O12, O14, O19, O20, O21 and O23;
+  - `-Wall -Wextra` is clean and `symgate.sh` passes.
+
+  M1's exit criterion (design §12: "T1-T9 pass in the harness") is met.
+- **What the harness cannot judge.** Absolute timing. In the harness a frame's
+  "presented" time is its commit, not a vblank. That leaves open T1's latency
+  limits, T2's prediction error (O24), and T8's render time, mosaic pacing and
+  GPU cost. They are M1-live's exit criterion (§12: T1 and T8 pass on real
+  vblank). `docs/live-trial.md` §5 measures them with `test/tools/trial_report.py`.
+- **Found in the acceptance round:**
+  - The Alt+Up bind of design §5.5 can open the native overview on the release
+    of a press that closed the QML overview. Hyprland 0.57.2 runs a Lua bind
+    again at the key's release when its press dispatched `global`. The plugin is
+    not at fault. The runbook uses a guarded bind, tested in the harness (see
+    "Known gaps").
+  - "29 stand-ins" in the earlier versions of this file was wrong. The scene
+    has 19 (`test/harness/scenes/standins.lua`), and T6 fires all of them.
 
 ## What works
 
@@ -44,7 +49,7 @@ In short:
     - wallpaper textures, live layers 0 and 1 in the tiles, and shadows;
     - the active frame, culling, and the drawn-or-cancel watchdog.
   - Windows, popups, subsurfaces, titlebars.so bars and fullscreen windows sit
-    within 1 px of their place in the tile.
+    where Hyprland draws them, scaled into the tile (O1).
 - **Liveness.**
   - The hidden workspaces of every board are woken at the toggle and pumped at
     60 fps.
@@ -54,8 +59,9 @@ In short:
 - **Keyboard.**
   - The focused client gets a keyboard leave at open and an enter at the close
     (O22's fallback): a lone-Alt client never sees the chord's Alt released.
-  - Binds keep working while the overview is open: 29 stand-ins covering every
-    bind shape the user has, locked, release and non-consuming ones included.
+  - Binds keep working while the overview is open: the 19 stand-ins of every
+    bind shape in the user's config (`scenes/standins.lua`), with locked,
+    release, non-consuming and pass-through binds among them.
   - Only unbound presses reach the overview, and releases stay balanced.
   - Keys supported: arrows, Tab, Home/End, Alt+Left/Right across monitors,
     Return/Space commit, Escape.
@@ -94,7 +100,8 @@ In short:
     taken back after).
   - An exception in any entry point cancels the overview; three mark it broken.
     Input still taken at CLOSED after a fault is given back.
-  - `-Wall -Wextra` is clean over all 13 sources.
+  - `-Wall -Wextra` is clean over all 13 sources (a full `-O2` compile, checked
+    again in the acceptance round).
   - `symgate.sh` passes: 135 Hyprland globals bound through `.dynsym`, none of
     ours exported.
 - **Interfaces.**
@@ -115,6 +122,8 @@ In short:
   - `unload.sh`.
   - `test/smoke.sh`, `test/t9_load.sh`, `test/accept.sh` (T1-T9) and
     `test/review_regress.sh`.
+  - `test/tools/trial_report.py`: the T1, T2, O24 and T8 verdicts from a timing
+    log taken on real page flips.
 - **Harness.**
   - Several instances, each with its own guards.
   - A keyboard keeper started by `start.sh` (pitfall 15).
@@ -140,113 +149,112 @@ before the vblank the plugin predicted. So in the harness:
 - the frame pacing (intervals) and the double-press behaviour are meaningful;
   absolute milliseconds are not.
 
-## Measured numbers
+## Acceptance tests T1-T9 (design §11.2)
 
-### Latency and smoothness
+`accept.sh --full` on `57f6883e9865`, 2026-12-08, one instance at a time
+(`acceptance-t<n>-<pid>`), 18 min 14 s. Counts are pass / fail / relative.
+The `--quick` run of the same build is in `test/README.md`.
 
-20 Alt+Up open and close cycles on 3 outputs, about 1.5 s apart:
-
-- keys came from `vkbd` with real key times;
-- the full M1 scene, `debug_timing = 1`;
-- analysed with `test/tools/presented.py`.
-
-The first cycle was the first open after the load.
-
-| | NESTED-1 (focused, most windows) | NESTED-2 | NESTED-3 |
+| test | status | what passed | what stays open |
 |---|---|---|---|
-| presented frames / animation intervals | 1905 / 624 | 1906 / 625 | 1906 / 630 |
-| animation intervals over 1.5 refreshes | 0 (all 1x) | 0 (all 1x) | 0 (all 1x) |
-| key -> commit of the first frame with e <= 0.95, p50 / p95 / max | 13.07 / 23.89 / 26.82 ms | 10.32 / 18.43 / 19.38 ms | 10.61 / 16.31 / 19.98 ms |
-| the first open after the load | 26.82 ms | 15.45 ms | 19.98 ms |
-| first frame's e vs the curve at its predicted time | 20/20 within 10 % (worst 0.0 %) | 20/20 | 20/20 |
-| delta-e vs the curve at the predicted times | 597/597 within tolerance (worst 0.4 %) | 581/581 | 581/581 |
-| prediction error p50 (headless: about one refresh) | 14.18 ms | 16.66 ms | 16.68 ms |
-| render begin -> post, p50 / p99 | 2.13 / 4.69 ms | 0.74 / 2.42 ms | 0.67 / 2.23 ms |
+| T1 latency | pass, latency relative (13 / 0 / 4) | 3 presses cold after a load (each after an unload and a load), 3 after a config reload, 25 idle (every client frozen) and 25 busy (a 60 fps mpv on every active workspace), on 3 outputs. Every press opened on every output. The first frame begun after the key already shows the overview, and its e is within 10 % of the curve at its predicted time (worst 0.0 %). The latencies are in the table below | every latency limit, which needs real vblank. The idle margin looks thin: to the predicted vblank, idle p95 is 17.5-20.2 ms against 20.7 |
+| T2 smoothness | pass, prediction relative (5 / 0 / 3) | 20 open-close runs and 20 double presses on 3 outputs: no presented interval over 1.5 refreshes inside the animations (1867 and 986 intervals, all at 1 refresh); delta-e at the predicted times within 10 % of the curve on every frame (1759 and 827 pairs, worst 0.4 %); the 2 s mosaics 100.0 % at 1 refresh | the prediction error (O24) on real page flips (here p95 16.6-17.5 ms, by construction) |
+| T3 liveness | pass, rates relative (10 / 0 / 5) | mpv, a foot counter, conflogs and Chrome in hidden tiles, 10 opens. First commit with a buffer after the key: mpv 4.4-30.7 ms, foot 0.3-4.4 ms (limit 33.4). Light phase: mpv 60.0-60.4 commits/s, 1.00-1.01 per presented frame, 0 drops; conflogs and foot 1.00 per frame. No suspended configure while open (10 of 10 opens); suspended again 1.9-5.2 ms after CLOSED. A pass-through switch while open shows 32 and stays OPEN (O23); a window moved to 26 while open keeps its rate | with Chrome playing, the nested outputs run at about 31 frames/s, so mpv's 0.95-1.02 commits per frame, the 45-50 % drop growth and the browser's 20 fps (p50; target 50) are relative. Chromium `--app` and an Electron app are not installed (Chrome stands in) |
+| T4 double press | pass (42 / 0 / 0) | a second press at 0, 8, 17, 50, 100, 150 and 300 ms and triple presses at 0, 50 and 100 ms, 20 runs each (200 runs): the right end state in time (every run at least 15.6 ms before its limit), 0 px against the reference, nothing drawn after CLOSED, e continuous at the predicted times. Table below | - |
+| T5 handover | pass (19 / 0 / 1) | 10 plain closes, 5 slow ones and 10 with a switch. The last overview frame against the first plain frame: max channel difference 0 without a switch, 1 with one. The first plain frames against the desktop: 0 and 1. Screenshots 0.6 s after CLOSED: 0. The cover against the desktop that follows: max 2. 0 nested pre-blurs; a moved workspace's tiles on its new board. NESTED-3 runs 47-53 frames/s during the close. Relative: the background's slide ends 0-19 ms before CLOSED | - |
+| T6 input and parity | pass (23 / 0 / 0) | 16 stand-in chords and the non-consuming Escape fire once each while open, the Alt release bind too, and Ctrl+Alt+code:11 switches NESTED-3 while open; the focused client gets no key while open and none stays held; lone Alt (O22); every tile clicked on all three boards (5, 6 and 6) commits; clicks over the bar, the dock, a notification card and empty space commit nothing; a click on a tile over a titlebars.so close button commits and the window stays; a pointer lock is given back at open; a grabbing popup is dismissed; the pointer leave at open (O21); a button held across the open; drag and drop; keyboard focus kept under `follow_mouse` 0, 1 and 2; a screenshot shows the overview (O9); Socket2 `openlayer`, `omaspaces>>opened`, `closelayer` and `omaspaces>>closed` once per open and close, 34 opens (O8) | - |
+| T7 robustness | pass (32 / 0 / 0) | in CLOSED, OPENING, OPEN and CLOSING: a `bfcavaco-omaspaces` layer (toggles declined while it is mapped), a tile window closed, a workspace destroyed, a config reload, a lock (3 of 3 keys reach the lock surface, nothing drawn while locked), an unload (a key and the pointer reach a client after it), an output removed and back (O12). Each is followed by a clean dump and no new log error. 12 wrong-typed or out-of-range options, each refused or replaced by a valid value with a message. A seeded fuzz of 1000 key and 200 pointer steps: 171 toggles, 43 commits, 0 faults, no key left held. Hyprland exiting while open writes `clean-exit` and no crash report | - |
+| T8 performance | partial (3 / 0 / 8) | the 3 outputs x 7 tiles x 3 windows scene, Chrome on 8 workspaces, `backdrop_blur` 1 and 2, 20 open-close cycles and a 10 s mosaic each: the plugin's draw CPU per monitor-frame p50 120.5-121.7 us, p99 467-469 us, max 1.25 ms (limits 500 and 1500 us) | the rest needs real hardware. Here Hyprland's render of the three outputs takes 15.7-16.6 ms per refresh (p50, summed), so the 553-570 intervals over 1.5 refreshes, the mosaic's 0-1.6 % at 1 refresh and the summed render p99 of 29-31 ms (limit 10) describe the nested setup. GPU time is not measured (no timer queries in M1). The `backdrop_blur` default (§11.2) waits for real numbers: blur 1 and 2 behave the same here |
+| T9 build, load, recovery | pass (75 / 0 / 0) | every branch of `load.sh` and `unload.sh`, the guard's verdicts included (our build, another plugin, Hyprland only once and twice); symgate; real loads in a nested instance; 20 successive ids: a median of 608 kB RSS per reload (limit 1 MB), threads 14, then 16 while loaded, then 14, fds 66 then 64; each build's unload counts show nothing left registered | `load.sh` and `unload.sh` against the live session (the trial); a real SIGSEGV crash report (the fakes copy the layout of real report 1364) |
 
-`presented.py` with T1's limits (`--max-p95-ms 20.7 --max-ms 37.4
---max-interval 0`) fails on NESTED-1 (p95 23.89 ms). That check is recorded but
-does not count: in the harness the limits measure the wrong thing (see above).
+Also on this build, the same day:
 
-The late samples, about 18-27 ms, are keys that arrived while the output was
-already rendering a frame: the first zoomed frame then comes one refresh later.
-The first frame after a key already shows e = 0.51-0.77, because it is drawn for
-its predicted presentation time on a fast-start curve.
+- **Smoke test** (`test/smoke.sh`): pass, 12 checks in 14 s.
+- **T9 on its own** (`test/t9_load.sh`): 75 of 75 in 59 s.
+- **Hardening checks** (`test/review_regress.sh`): 11 of 11 in 39 s.
+- **O1 and O3 placement** (a scratch script on the M1 scene, OPEN, e = 0): see
+  O1 and O3 below.
+- **A dry run of the live trial** (`docs/live-trial.md`) in nested instances:
+  - the runtime binds of step 3 and their QML fallback, with the plugin
+    loaded, declining and unloaded;
+  - `debug_timing` on and off at runtime, the marks and `trial_report.py`;
+  - the dump health check;
+  - a load and an unload each reload the config (a runtime bind made before is
+    gone after).
 
-### Double press
+  It found the bind problem below, and a bug in the first version of
+  `trial_report.py` (fixed before its commit): without `--hz` it let
+  `presented.py` measure the refresh from the presented intervals, which a
+  slow scene halves.
 
-All clients were frozen (SIGSTOP). Each screen was compared 0.6 s after CLOSED
-with a desktop reference, on all 3 outputs. The reference was stable: 0 px
-between two shots 0.5 s apart.
+### Latency (T1)
 
-| second press after | state at the second press | e then | CLOSED after the second toggle | limit (§6.4 + 1 refresh) | differing pixels | draws after CLOSED |
+Key to the commit of the first frame with e <= 0.95, ms, p50 / p95 / max. In
+brackets: to its predicted presentation, p95 / max. The limits (§11.2) apply on
+real page flips: idle p95 <= 20.7 and max <= 37.4; busy and cold p95 and max
+<= 37.4.
+
+| presses | NESTED-1 (focused, most windows) | NESTED-2 | NESTED-3 |
+|---|---|---|---|
+| idle (25) | 2.6 / 4.4 / 9.0 (17.5 / 18.1) | 3.4 / 5.9 / 10.4 (20.2 / 21.5) | 4.2 / 7.2 / 11.6 (19.2 / 21.1) |
+| busy (25) | 11.4 / 17.1 / 17.9 (32.5 / 33.0) | 10.0 / 17.0 / 18.1 (32.2 / 32.9) | 10.2 / 17.0 / 17.6 (32.7 / 33.3) |
+| cold, after a load (3) | 18.3 / 19.2 / 19.2 (34.2 / 34.3) | 16.3 / 19.4 / 19.7 (32.3 / 32.5) | 16.3 / 16.9 / 17.0 (32.8 / 32.8) |
+| cold, after a config reload (3) | 8.7 / 9.2 / 9.3 (24.7 / 24.8) | 13.5 / 15.2 / 15.4 (28.6 / 29.7) | 15.9 / 18.0 / 18.2 (34.0 / 34.3) |
+
+How to read it:
+
+- **Idle.** The first frame after the key commits within a few ms here. On real
+  hardware the wait for the vblank comes on top (see above). If the plugin's
+  prediction holds on real flips, idle p95 will be close to the bracketed
+  17.5-20.2 ms, near the 20.7 ms limit.
+- **Busy.** A flip is pending on every output, so the first zoomed frame comes
+  one refresh later: about 32-33 ms to the predicted vblank, within 37.4.
+- **Cold.** The first press after a load also lands about one refresh later
+  than a warm one (O25).
+- **The toggle.** It runs inside the key's own handling: its anchor is the
+  key's stamp, 0.03 ms old at the median (1.1 ms at most, with vkbd's whole-ms
+  key times).
+
+### Double press (T4)
+
+20 runs per row, all clients frozen, 3 outputs; each screen compared 0.6 s after
+CLOSED with a desktop reference.
+
+| second press after | e at the second press | end state | ends, ms after the last toggle | worst margin to the limit | differing px | draws after CLOSED |
 |---|---|---|---|---|---|---|
-| (single open, then close) | OPEN | 0 | 210.3 ms | 236.7 ms | 0 | 0 |
-| 0 ms | OPENING | 0.998 | 16.8 ms | 33.4 ms | 0 | 0 |
-| 50 ms | OPENING | 0.397 | 122.6 ms | 149.3 ms | 0 | 0 |
-| 150 ms | OPENING | 0.034 | 205.0 ms | 229.2 ms | 0 | 0 |
-| 300 ms | OPEN | 0 | 204.2 ms | 236.7 ms | 0 | 0 |
-
-The other runs agree:
-
-- the behaviour stage's T4 quick run: second press at 0, 8, 17, 50, 100, 150
-  and 300 ms and triple presses, 2 runs each, all 0 px, every triple ended OPEN;
-- the smoke test's double and triple press at 50 ms (0 px).
-
-### Liveness
-
-- **mpv in a hidden tile** (testsrc2 at 60 fps, on hidden workspace 22, overview
-  open). The recording of NESTED-2 with `rec.sh -D` had 147 frames in 2.44 s:
-  59.86 fps, every interval 1x. The tile changed in 131 of 131 frame pairs
-  (0.2-2.4 s); the longest time without a change was 19 ms. A placeholder tile in
-  the same recording changed in 0 of 131 pairs. mpv's `frame-drop-count` stayed
-  0. Its `estimated-frame-number` advances at 60/s even when the workspace is
-  hidden, so it does not measure presented frames.
-- **Behaviour stage:**
-  - mpv in a hidden tile: 102 of 102 pairs;
-  - the foot counter: 127 of 128;
-  - hidden conflog: first frame callback 0.3 ms after the key, `suspended=0`
-    while open and `suspended=1` only at the close;
-  - Chrome on a hidden workspace: rAF and video at 60 fps in the first 100 ms
-    period;
-  - Firefox: `visibilitychange` 3.8 ms after the key, then rAF 40 and 60 fps.
-    Its video runs at about 20 fps in the nested harness either way, which is
-    Firefox's limit there.
+| 0 ms | 0.997 | CLOSED | 0.1-17.8 | 15.6 ms | 0 | 0 |
+| 8 ms | 0.885 | CLOSED | 8.8-15.6 | 26.4 ms | 0 | 0 |
+| 17 ms | 0.768 | CLOSED | 33.4-43.0 | 26.1 ms | 0 | 0 |
+| 50 ms | 0.397 | CLOSED | 117.0-122.5 | 27.9 ms | 0 | 0 |
+| 100 ms | 0.122 | CLOSED | 183.9-188.4 | 21.2 ms | 0 | 0 |
+| 150 ms | 0.034 | CLOSED | 200.6-204.5 | 24.7 ms | 0 | 0 |
+| 300 ms | 0 | CLOSED | 202.1-209.0 | 27.7 ms | 0 | 0 |
+| triple, 0 ms | 0.995 | OPEN | 283.8-289.4 | 26.6 ms | 0 | 0 |
+| triple, 50 ms | 0.949 | OPEN | 267.4-274.2 | 27.2 ms | 0 | 0 |
+| triple, 100 ms | 0.974 | OPEN | 274.5-290.1 | 18.9 ms | 0 | 0 |
 
 ### Cost
 
-- **Plugin draw CPU, per monitor-frame.** One draw per render begin while not
-  CLOSED: 5859 draws in the integration instance, 3 outputs, 5 tiles each.
-  - All outputs: p50 23 us, p99 127 us, max 237 us.
-  - Per output, p50 / p99: NESTED-1 29 / 139 us, NESTED-2 21 / 112 us,
-    NESTED-3 17 / 119 us.
-  - T8's budget is 0.5 ms p50 and 1.5 ms p99, but this is CPU only. GPU time was
-    not measured.
-- **Nested pre-blurs.** 0 in those 5859 draws, and 0 in 33,685 draws of the
-  foundation run.
+- **Plugin draw CPU per monitor-frame.**
+  - T8's 3 x 7 x 3 scene: p50 120.5-121.7 us, p99 467-469 us, max 1.25 ms.
+  - The M1 scene (the trial's dry run, 1106 draws): p50 23 us, p99 116 us;
+    per output p50 17-29 us.
+  - T8's limits: 0.5 ms p50 and 1.5 ms p99. This is CPU only; GPU time was not
+    measured.
+- **Hyprland's render while the overview is up** (begin -> post, summed over
+  the 3 outputs per refresh).
+  - The M1 scene: p50 3.1-3.7 ms, p99 8.9-10.1 ms; per output p50 0.6-2.1 ms.
+  - T8's scene: p50 15.7-16.6 ms.
+  - Both are nested renders. The live machine has one monitor.
+- **Nested pre-blurs (O19).** 0 in 76,397 draws: T1-T8 of the `--full` run and
+  RV. In the same draws: 0 draws into a snapshot or capture, and 0 fault,
+  broken or watchdog events.
 - **Reloads (T9).**
-  - A median of 544 kB more RSS per reload: 512 kB file-backed, 33 kB anonymous.
-    This is each unloaded id staying mapped (`-z nodelete`).
-  - Threads: 15, then 16 while loaded, then 15 after the last unload.
-  - File descriptors: 64 before and after.
-
-## Regression run of the integration
-
-One instance, `scene-m1.sh`, 3 outputs, build `fcead38d6c1d` loaded with
-`debug_timing = 1`, clients as in the M1 scene. An extra mpv was put on hidden
-workspace 22.
-
-| item | result |
-|---|---|
-| smoke test (`test/smoke.sh`, own instance, 2 outputs) | PASS, 11 checks plus stop: load, keys-closed, binds-open, escape, arrows-return, no-key-open, no-stuck, double-50 (CLOSED 117.2 ms after the second toggle, limit 166.0, 0 px), triple-50, unload-open, logs |
-| open and close | PASS: 0 px against the reference after the close, no draw after CLOSED |
-| double press at 0, 50, 150 and 300 ms | PASS: see the table above |
-| a pass-through bind while open | PASS. Ctrl+Alt+S and XF86AudioRaiseVolume stand-ins fired and the overview stayed OPEN. Super+2 switched NESTED-1 from 11 to 12 while OPEN: it stayed open, the hidden windows were re-asserted (the deferred pass found 5 just suspended), the active frame moved to 12, and the close zoomed into 12 |
-| mpv on a hidden workspace | PASS: live in its tile, 131/131 changed pairs at 59.86 fps |
-| lock while open | PASS. `cancel why=session locked inline=1` came 53 us after lockclient's `lock_requested` (OPEN -> CANCELLED -> CLOSED), with no draw while locked. All keys typed while locked (a, b, Alt+Up, c) reached the lock surface, and Alt+Up did not open the overview. After the unlock (SIGUSR1), open and close work |
-| unload while open | PASS. Hyprland stayed alive, the build was unlisted and `hyprctl omaspaces` gone, and 0 px differed from the reference at +0.6 s. `clean-exit` holds `fcead38d6c1d <sig>`, and Alt+Up's Lua call returns `handled=false`. Super+2 and Super+1 still switch. A new client got keyboard focus and the key `c` |
-| 20 key-to-first-frame samples | done: see the latency table (relative only) |
-| logs | No crash report. Nothing in the timing log was a fault, broken or watchdog event. The only cancel was the lock's. The nested log has only start-up noise (aquamarine DRM and libseat, the WAYLAND-1 mode, the hyprcursor theme, EGL priority) and the known benign `setPointerFocus without a valid pointer` and `CConfigWatcher` lines |
-| T9 (`test/t9_load.sh`), rerun after the build-salt change | PASS, 72 of 72 checks in about 2.5 min (21 salted builds compiled). Fake world 55, symgate 3, real 14 including stop |
+  - A median of 608 kB more RSS per reload: 576 kB file-backed, 32 kB
+    anonymous. This is each unloaded id staying mapped (`-z nodelete`). The
+    largest single step was 912 kB (1968 kB in the run of T9 on its own).
+  - Threads: 14, then 16 while loaded, then 14 after the last unload.
+  - File descriptors: 66 before, 64 after.
 
 ## Hardening round (build `57f6883e9865`)
 
@@ -255,8 +263,9 @@ checked again by a skeptic) and the first runs of the acceptance tests found the
 problems below. All are fixed in `57f6883e9865` except IN-05. The last column is
 the check that shows the fix: `test/review_regress.sh` (RV), the acceptance tests
 or T9; where the harness cannot show it, why. RV passes all 11 checks on
-`57f6883e9865`. On `fcead38d6c1d` its 9 finding checks and gap c all fail
-(RR-04's by construction: that build's dump has no cursor redraw counter).
+`57f6883e9865` (run again in the acceptance round). On `fcead38d6c1d` its 9
+finding checks and gap c all fail (RR-04's by construction: that build's dump
+has no cursor redraw counter).
 
 | id | problem | fix | check |
 |---|---|---|---|
@@ -272,7 +281,7 @@ or T9; where the harness cannot show it, why. RV passes all 11 checks on
 | IN-02 | The second click of a double click reached the target's window while its tile grew. | An empty grab (the closing guard) stays from a commit until CLOSED. | RV.IN-02; T6 tile clicks. |
 | IN-03 | An exception between `take()` and the state change left input taken at CLOSED. | As LT-02. | As LT-02. |
 | IN-04 | `load.sh` gave no strike for a Hyprland-only backtrace. | Another plugin's `.so` in the backtrace: no strike. Hyprland and system libraries only: a note in `ST/hl-crashes`, and a strike at the second such crash of the same id. | T9 fake world: `guard-report-hyprland-only`, `-other-id`, `-twice`, and the titlebars and log-tail cases. |
-| IN-05 | (plausible, minor) A smoke test squeezed by a busy login can turn a timing miss into a strike. | Not fixed. | — |
+| IN-05 | (plausible, minor) A smoke test squeezed by a busy login can turn a timing miss into a strike. | Not fixed. | - |
 | IN-06 | The overview's cursor override shared kill mode's group, so a close cleared the kill crosshair. | Our override is in the lowest group. | RV.IN-06. |
 | T5 | The last frames of a close lacked the window's last pixel row and column (e short of 1 by 1e-5). | The big tile is the full output when less than half a pixel from it. | T5.plain-handover, plain-long-handover. |
 | T5 | The switch cover came from a quarter-size texture. | Full-size textures for the growing tile and the cover. | T5.switch-handover, switch-cover. |
@@ -292,73 +301,70 @@ The M1 gaps closed in the same round:
   with and without a switch.
 - **b. O21**, with keyboard focus kept at the close under `follow_mouse` 0, 1
   and 2 (T6).
-- **c. Selection after a bind's switch.** It follows the new active
-  workspace of the focused monitor (RV.gap-c). QML's `rebuild()` keeps the
-  selected workspace by id instead (`Service.qml`), so this differs from QML.
-  It matches how QML picks the selection when it opens.
+- **c. Selection after a bind's switch.** It follows the new active workspace
+  of the focused monitor (RV.gap-c). QML's `rebuild()` keeps the selected
+  workspace by id instead (`Service.qml`), so this differs from QML. It matches
+  how QML picks the selection when it opens.
 - **d. Counts.** The dump's `hooks` line and `unload-counts` cover listeners,
   timers, tracked doLaters, key handler pushes, seat grabs, Lua functions,
   the hyprctl command and the bus event. T9 checks the counts of every build
   it unloads: nothing stays registered.
 
-## Acceptance tests T1-T9 (design §11.2)
-
-`accept.sh --quick` on `57f6883e9865` (counts are pass / fail / relative; the
-evidence of each run is in `test/README.md`, "Runs on build 57f6883e9865"):
-
-| test | status | done | missing |
-|---|---|---|---|
-| T1 latency | pass, latency relative (13 / 0 / 4) | cold after a load and after a config reload, 6 idle and 6 busy presses (a 60 fps mpv on 11 and 31) on 3 outputs: frames, the first frame after the key and its e. Key to the first overview frame, p95 per output: idle 3.5-5.8 ms, busy 9.5-16.8 ms (to its predicted presentation: 16.9-20.7 and 25.8-32.8 ms), within the limits in the harness | `--full` (25 + 25 presses) on this build; every absolute limit, which needs real vblank (§15.2) |
-| T2 smoothness | pass, pacing relative (4 / 0 / 4) | 4 open-close runs: no interval over 1.5 refreshes inside the animations; delta-e at the predicted times within 10% of the curve on every frame (worst 0.3%); 4 double presses: 3 intervals over 1.5 refreshes, each a slow render of Hyprland's (12.7-13.8 ms; the plugin's draw 0.03-0.04 ms); the 2 s mosaics 100% at 1x | 20 runs of each (`--full`); the prediction error (O24) on real page flips (here p95 about 17 ms: "presented" is the commit) |
-| T3 liveness | pass, rates relative (10 / 0 / 5) | mpv, foot, Chrome and conflogs in hidden tiles: first commit after the key 0.4-23.3 ms; at full rate in the light phase (mpv 60 commits/s, 0 drops; conflogs 1.00 per frame); no suspended configure while open; suspended again 2.4-2.6 ms after CLOSED; a pass-through switch and a window move while open (O23). With Chrome the outputs run at about 30 frames/s in the harness, so the rates there are relative | a Chromium `--app` window and an Electron app (not installed; Chrome stands in); the browser's rate on real hardware |
-| T4 double press | pass (42 / 0 / 0) | a second press at 0, 8, 17, 50, 100, 150 and 300 ms and triples at 0, 50 and 100 ms (2 runs each): the end state in time, 0 px against the reference, nothing drawn after CLOSED, e continuous | 20 runs per gap (`--full`) |
-| T5 handover | pass (19 / 0 / 1) | the last overview frame against the first plain frame: max channel difference 0 without a switch, 1 with one; the cover against the desktop that follows: max 2; 0 nested pre-blurs; a moved workspace's tiles on its new board. Relative: the background's slide against CLOSED | `--full` (10-24 runs per case) |
-| T6 input and parity | pass (23 / 0 / 0) | 17 stand-ins of every bind shape fire while open (29 with `--full`); no key reaches a client while open, none stays held; lone Alt (O22); tile clicks on all three boards, right-hand tiles included; clicks over the bar, the dock, a notification card and empty space commit nothing; a click over a titlebars.so button commits the tile and keeps the window; a pointer lock given back at open; a grabbing popup; the pointer leave at open (O21); a button held across the open; drag and drop; keyboard focus kept under `follow_mouse` 0, 1 and 2; a screenshot shows the overview (O9); Socket2 events (O8) | every tile and all 29 stand-ins (`--full`) |
-| T7 robustness | pass (32 / 0 / 0) | in CLOSED, OPENING, OPEN and CLOSING: a `bfcavaco-omaspaces` layer, a tile window closed, a workspace destroyed, a config reload, a lock, an unload, an output removed and back (O12), each followed by a clean state and no new log error; 12 wrong-typed or out-of-range options, each refused or replaced by a valid value with a message; a seeded fuzz of 250 key and 50 pointer steps (0 faults, no key left held); Hyprland exiting while open writes `clean-exit` and no crash report | the 1000 + 200 step fuzz (`--full`) |
-| T8 performance | partial (3 / 0 / 8) | the 3 x 7 x 3 scene, `backdrop_blur` 1 and 2: the plugin's draw CPU per monitor-frame p50 118-123 us, p99 282-317 us (limits 500 and 1500 us). Relative: intervals, mosaic pacing and the summed render time, as Hyprland's own render of the three outputs takes 15.7-16.9 ms (p50) in the harness; GPU time is not measured (no timer queries in M1) | real hardware and GPU time: the second-VT run (§15.2); the `backdrop_blur` default (§11.2) waits for it |
-| T9 build, load, recovery | pass (61 / 0 / 0 in the suite: fake and symgate; 75 of 75 with the real part on its own) | every branch of `load.sh` and `unload.sh`, the guard's verdicts included (our build, another plugin, Hyprland only once and twice); real loads in a nested instance; 20 successive ids; each build's unload counts: nothing left registered | `load.sh` and `unload.sh` against the live session (forbidden here); a real SIGSEGV crash report (the fakes copy the layout of real report 1364) |
-
-M1's exit criterion is "T1-T9 pass in the harness". With `--quick` on
-`57f6883e9865` nothing fails. What stays open is what the harness cannot
-judge: T1's and T2's absolute timing and T8 need real vblank and GPU time (the
-second-VT run, §15.2), and `--full` has not run on this build.
-
 ## Open questions O1-O26 (design §14)
 
-Must-pass questions are marked (must).
+Must-pass questions are marked (must). "Measured on `fcead38d6c1d`" marks
+evidence that was not taken again on this build.
 
 | | answer | evidence and notes |
 |---|---|---|
-| O1 (must) | **pass** | At e = 0, the following measured within 1 px of the desktop geometry scaled into the tile: the popup-and-subsurface client's toplevel, its subsurface and its xdg popup; a bottom-layer card; the hyprbars titlebars. A fullscreen foot exactly covers its tile. Measured on the foundation build and again on `fcead38d6c1d` |
+| O1 (must) | **pass** | On `57f6883e9865`, M1 scene, OPEN (e = 0, tile scale 0.166). The popup-and-subsurface client's toplevel, its subsurface and its xdg popup in the active tile, and the bottom-layer card in three tiles, were measured by colour class against the desktop geometry scaled into the tile box. Every box's centre lies within 0.4 px of its place. Every edge lies within 1.5 px, and every box is inset on all four sides by its anti-aliased edge, so nothing is shifted. At e = 1, T5's grown tile equals the plain desktop pixel for pixel (max 0 without a switch, 1 with one). RV.RR-02 checks scale 2. The titlebars and a fullscreen foot (exactly covering its tile) were measured on `fcead38d6c1d` |
 | O2 | **fail, fallback chosen** | Nothing clips window content to the tile. M1 accepts D4: a fullscreen window has square corners where the tile is rounded (about 4.6 px), and a window that extends past its monitor overflows its tile. The fix is the M2 tile framebuffers |
-| O3 (must) | **pass** | `renderLayer` places layers 0 and 1 right in the tiles: the background layer is live in the active tile, and the bottom layer in every tile of its monitor. In two shots 1 s apart, only the moving layer regions differ |
-| O3b | not tested | There is no Omasense in the harness scene. The fallback is ready: Omasense only in the active tile until M2 |
-| O4 | not measured | `backdrop_blur` stays 1 (live). The GPU cost of live vs xray blur is T8's |
-| O5 (must for mpv, foot) | **pass** | mpv 131/131 and 102/102 changed pairs in hidden tiles, foot 127/128, at 60 fps. No protocol error in any client log or the compositor log. Suspension is restored at the close (`suspended=1` only then). Browser resume: Chrome at 60 fps within the first 100 ms period; Firefox visible after 3.8 ms |
+| O3 (must) | **pass** | On `57f6883e9865`: the bottom layer is drawn in every tile of its monitor where no window covers it (3 tiles here), within 0.5 px. It is live: in two shots 1 s apart while open, its moving bar changed in all three tiles (161 px each). The only other changes were a hidden window's counter in its tile and the blurred desktop behind the scrim. The background layer live in the active tile: measured on `fcead38d6c1d` |
+| O3b | partial | The live scenes carry Omasense stand-ins: three translucent, blurred cards on a bottom layer per output (`scene-live.sh`). In every tile they are drawn with no nested pre-blur (O19). The grown tile equals the desktop with them in it (T5), and their cost is inside T8's numbers. Their frosted look in small tiles was not judged by eye, and real Omasense was not run. Fallback ready: Omasense only in the active tile until M2 |
+| O4 | not measured | `backdrop_blur` stays 1 (live). In T8, blur 1 and 2 pace the same in the harness (570 and 553 intervals over 1.5 refreshes, all Hyprland's renders). GPU time needs timer queries (M2); the live trial can compare the two by pacing (`docs/live-trial.md` §5) |
+| O5 (must for mpv, foot) | **pass** | T3 on `57f6883e9865`. In hidden tiles the first commit with a buffer comes 4.4-30.7 ms (mpv) and 0.3-4.4 ms (foot) after the key. At full output rate, mpv makes 60.0-60.4 commits/s with 0 drops, and foot and the conflogs draw 1.00 frames per presented frame. No protocol error in any client log of T1-T8. Suspension is restored 1.9-5.2 ms after CLOSED. Browser resume (not must): Chrome's first frame 29-61 ms after the key; its rate is relative here |
 | O6 | partial | Keysyms come from the given keyboard's own xkb state: wtype sends evdev code 1, and the plugin still saw Right, Left, End and Escape. Other layouts and `caps:escape` were not tested, because the virtual keyboards bring their own keymaps |
-| O7 | **pass** | `toggle` is callable after a runtime load and after a config reload, and its `pcall` returns `ok=true handled=true`. The toggle's anchor is the key's own stamp (key age 0.03-0.09 ms; about 1 ms at most with vkbd, whose key times are whole milliseconds), so the bind runs inside the key's own `onKeyboardKey` |
-| O8 | partial | The hyprctl command is reachable (every test uses it). The bus event `omaspaces.toggled` reaches Lua `hl.on` after a load and after a config reload. One limit: Hyprland 0.57.2 drops plugin events on every reload, and the plugin re-adds them, but an `hl.on` written in the config file itself runs before the re-add and does not bind; a runtime `hl.on` works. The Socket2 events (`openlayer>>bfcavaco-omaspaces`, `omaspaces>>opened`, `omaspaces>>closed`) are posted by the code, but no test has captured them yet |
-| O9 (must) | **pass** | A grim (screencopy) shot taken while open shows the presented overview and triggers no extra render: every render begin during a 2.1 s grim was a normal one (`ctx=1 snap=0 cap=0`). Window-close and layer-unmap snapshots taken while open emit no render stages. So the plugin never draws into snapshots or capture buffers. Mirrors were not tested |
-| O10 | **pass** | The lock event fires before the lock surface gets keys. The cancel comes 0.05-0.09 ms after `lock_requested`, inline. Every key typed while locked reaches the lock surface, and nothing is drawn while locked. Checked in OPENING, OPEN and CLOSING |
-| O11 | partial | Fullscreen windows in tiles: pass. Pinned, special and tearing windows: not tested. The fallback for special workspaces (hide them on open) is M4's |
-| O12 (must, M1) | **pass** | Tested: NESTED-3 removed and re-created in every state; the selection's output removed while open; every output removed while open (`cancel why=no monitor left`); all outputs back with new ids. No crash, and the states complete |
-| O13 | partial | T1 numbers on 3 outputs, headless only (above). T8 not run |
-| O14 (must, M1) | **pass** | T9: 20 successive ids were loaded, opened, closed and replaced, at a median of 544 kB per reload (limit 1 MB). The same id reloads with a fresh state. After the last unload there is no stale handler, grab or owned key, and threads and fds are back to the baseline |
-| O15 | **pass** | Committing a workspace that does not exist yet lands it on the tile's monitor (keyboard and click). With a rule binding it to another monitor, it is created there, as Hyprland's dispatcher and QML do; that monitor then shows the cover of the new workspace (polish later) |
+| O7 | **pass** | `toggle` is callable after a runtime load and after a config reload (T1's cold presses: 6 of 6 opened), and its `pcall` returns `ok=true handled=true`. The toggle's anchor is the key's own stamp: key age 0.03 ms at the median, 1.1 ms at most with vkbd's whole-ms key times. So the bind runs inside the key's own `onKeyboardKey` |
+| O8 | **pass, one limit** | The hyprctl command is reachable (every test uses it). The Socket2 events reach a client once per open and close, in order: `openlayer>>bfcavaco-omaspaces`, `omaspaces>>opened`, `closelayer>>bfcavaco-omaspaces`, `omaspaces>>closed` (T6.socket2, 34 opens). The bus event `omaspaces.toggled` reaches Lua `hl.on` after a load and after a config reload. The limit: Hyprland 0.57.2 drops plugin events on every reload and the plugin re-adds them, but an `hl.on` in the config file itself runs before the re-add and does not bind; a runtime `hl.on` works |
+| O9 (must) | **pass** | A grim (screencopy) shot taken while open shows the overview (T6.screenshot: a mean of 7.0 levels from the closed desktop over the whole output). In 76,397 draws of T1-T8 and RV, none went into a snapshot or a capture buffer; T7's window closes and workspace destroys while open take snapshots. A mirror does not draw the plugin's board (RV.RR-01), and its source draws |
+| O10 | **pass** | T7, in each state: keys typed while locked reach the lock surface (3 of 3), nothing is drawn while locked, the state ends CLOSED, and an open after the unlock works. The cancel comes 0.05-0.09 ms after `lock_requested`, inline (measured on `fcead38d6c1d`) |
+| O11 | partial | Fullscreen windows in tiles: pass (the live scenes have fullscreen mpv, foot and conflog; RV.RR-04 for the LAST_MOMENT path). Pinned, special and tearing windows: not tested. The fallback for special workspaces (hide them on open) is M4's |
+| O12 (must, M1) | **pass** | T7: NESTED-1 removed and created again in CLOSED, OPENING, OPEN and CLOSING; each time a clean state and no log error. On `fcead38d6c1d` also: the selection's output removed while open, every output removed while open (`cancel why=no monitor left`), all outputs back with new ids |
+| O13 | partial | T1 on 3 outputs and T8's CPU on 3 x 7 x 3, headless (above). The absolute numbers wait for real page flips; the live machine has one monitor |
+| O14 (must, M1) | **pass** | T9: 20 successive ids were loaded, opened, closed and replaced, at a median of 608 kB per reload (limit 1 MB). The same id reloads with a fresh state. After the last unload there is no stale handler, grab or owned key; threads are back to the baseline and fds below it |
+| O15 | **pass** | Committing a workspace that does not exist yet lands it on the tile's monitor (keyboard and click). With a rule binding it to another monitor, it is created there, as Hyprland's dispatcher and QML do; that monitor then shows the cover of the new workspace (polish later). Measured on `fcead38d6c1d` |
 | O16 | not tested | Fallback, if needed: grow the box by 3 px |
 | O17 | not tested | M3 |
 | O18 | not tested | The harness and `load.sh` set options after the load |
-| O19 (must) | **pass** | 0 nested pre-blurs in every run: 33,685 draws (foundation), about 9000 (behaviour) and 5859 (integration). The desktop pre-blur is intact after the close. A control build without the nested scope queued 238 nested pre-blurs in 121 of 194 frames and left a blurred overview behind the translucent foot |
-| O20 (must) | **pass** | Only unbound presses reach the overview; every bind shape keeps running; releases are balanced (0 unbalanced keys, 36 owned releases swallowed, no handler, owned key or grab left). Here too: Ctrl+Alt+S, the volume key and Super+2 fired while open |
-| O21 (must) | **pass** | On `57f6883e9865`: the client under the pointer gets a `wl_pointer.leave` at open (T6.leave); a button pressed before the open keeps its client until its release, then the leave follows (T6.held-button, no Hyprland error); keyboard focus is kept at the close under `follow_mouse` 0, 1 and 2 (T6.follow-mouse-0/1/2; the user's session has 1). Also: the grab holds; clients get no motion, button or axis while open; a pointer-locked client is unlocked at open (T6.lock); a grabbing popup is dismissed (T6.popup); a drag in progress at open ends cleanly (T6.dnd); a click on the tile over a titlebars.so close button commits and the window stays; clicks over the input regions of layers 2 and 3 never commit; the second click of a double click reaches nobody (RV.IN-02) |
+| O19 (must) | **pass** | 0 nested pre-blurs in 76,397 draws on `57f6883e9865` (T1-T8 and RV), and the state's `nestedPreBlurs` stays 0 (T5). The desktop pre-blur is intact after the close (T5: 0 px against the desktop). On the foundation build, a control build without the nested scope queued 238 nested pre-blurs in 121 of 194 frames and left a blurred overview behind the translucent foot |
+| O20 (must) | **pass** | Only unbound presses reach the overview, and every bind shape keeps running while open: T6's stand-ins, Escape's non-consuming bind and a pass-through switch. No key reaches the focused client while open and none stays held (T6). Releases stay balanced: T7's 1000-step fuzz leaves no key held and no release without a press. The smoke test's binds fire while open too |
+| O21 (must) | **pass** | T6 on `57f6883e9865`. The client under the pointer gets a `wl_pointer.leave` at open (T6.leave). A button pressed before the open keeps its client until its release, then the leave follows (T6.held-button, no Hyprland error). Keyboard focus is kept at the close under `follow_mouse` 0, 1 and 2 (the user's session has 1). A pointer-locked client is unlocked at open and gets no relative motion (T6.lock). A grabbing popup is dismissed (T6.popup). A drag in progress at open ends cleanly (T6.dnd). A click on the tile over a titlebars.so close button commits and the window stays. Clicks over the input regions of layers 2 and 3 never commit. The second click of a double click reaches nobody (RV.IN-02) |
 | O22 | **pass, with the fallback** | A lone-Alt client (`conflog --lone-alt`) toggles its menu 0 times over an Alt+Up open and close: the focused client gets a keyboard leave at open (T6.lone-alt) and an enter at the close |
-| O23 (must) | **pass, with a different fix** | The bus events (`workspace.active`, `window.moveToWorkspace`, `window.active`) fire *before* `updateSuspendedStates` in the same call, so a pass in the same call finds nothing. The plugin queues a tracked `doLater` pass at those events and at every key press, before the binds run. It wakes what Hyprland just suspended before the configures go out. Hidden clients saw only `suspended=0` while open. In the integration run, Super+2 while open: the later pass found 5 windows suspended and woke them |
-| O24 | not measurable here | In the headless harness the prediction error is about one refresh by construction. This needs the second-VT run. The margin already comes from Hyprland's render times (`render_margin_ms = -1`) |
-| O25 | partial | Cold start without shader warm-up: the first open after the load reached its first zoomed frame in 26.82 / 15.45 / 19.98 ms (headless). The warm p50 was 13.07 / 10.32 / 10.61 ms. Warm-up was not tried |
+| O23 (must) | **pass, with a different fix** | The bus events (`workspace.active`, `window.moveToWorkspace`, `window.active`) fire *before* `updateSuspendedStates` in the same call, so a pass in the same call finds nothing. The plugin queues a tracked `doLater` pass at those events and at every key press, before the binds run. It wakes what Hyprland just suspended before the configures go out. T3 on `57f6883e9865`: no suspended configure while open in 10 of 10 opens, including a pass-through switch while open (NESTED-3 shows 32, still OPEN) and a window moved to 26 while open (no drop in its frames). Suspension is handed back after each T7 case (the conflog on 32 is `suspended=1` again) |
+| O24 | not measurable here | In the headless harness the prediction error is about one refresh by construction (T2: p95 16.6-17.5 ms). `trial_report.py`'s `O24-prediction` judges it on real flips. The margin already comes from Hyprland's render times (`render_margin_ms = -1`) |
+| O25 | partial | Cold start without shader warm-up: the first press after a load reaches the commit of its first zoomed frame in 16.3-18.3 ms (p50), against 2.6-4.2 ms idle and 10.0-11.4 ms busy. To the predicted vblank, p95 is 32.3-34.2 ms (limit 37.4): about one refresh later than a warm press. Warm-up was not tried |
 | O26 | seen, fallback planned | Windows are drawn at about 1/6 scale without mipmaps, so fine text aliases and shimmers during the zoom. The fallback, M2 tile framebuffers at 2x downsampled, is planned for M2 |
 
 ## Known gaps and deviations
 
+- **The Alt+Up bind of design §5.5 needs a release guard.**
+  - Hyprland 0.57.2 runs a Lua bind a second time, at the key's release, when
+    its press dispatched `global`. A bind that only calls the plugin runs once.
+    Measured in the harness: a function bind with `global` ran twice per tap,
+    and twice per 300 ms press.
+  - The effect: a press that closes the QML overview goes to QML, because the
+    plugin declines while the QML overlay is mapped. QML unmaps its overlay
+    140-250 ms later. If the key is still held then, the release run calls the
+    plugin, finds no overlay, and the native overview opens. Reproduced in the
+    harness.
+  - The fix: `docs/live-trial.md` (steps 3 and 10) sends the release run of a
+    press that went to QML to QML only, which reacts to presses only. Tested in
+    the harness: a tap, a 300 ms press, a press while the overlay is mapped, the
+    overlay gone before the release, Alt+Shift+Up then a held Alt+Up, and the
+    plugin unloaded.
+  - A cleaner fix for a later build: `toggle()` could decline calls made while
+    Hyprland handles a key release. That is a plugin change, so it needs a new
+    id and a full rerun.
 - **Translucent windows in tiles.** They blur against the monitor's cached blur
   (the desktop behind), not the tile's own wallpaper. This is the price of no
   nested pre-blur (O19).
@@ -378,8 +384,22 @@ Must-pass questions are marked (must).
 - **IN-05 (plausible, minor) is not fixed.** A smoke test squeezed by a busy
   login can turn a timing miss into a strike of a good build; the strike is
   cleared by hand (see `README.md`, Recovery).
+- **Not tested anywhere yet:**
+  - X11 (XWayland) windows (the harness has no XWayland);
+  - the bar's popups and menus (quickshell);
+  - a real Chromium `--app` window and an Electron app;
+  - monitor hot-plug of a real cable;
+  - a VT switch while the overview is open;
+  - other keyboard layouts (O6);
+  - pinned, special and tearing windows (O11).
+
+  `docs/live-trial.md` §7 asks the trial to watch for the first five.
+- **`debug_timing` writes every key press** (code and time) to `timing.log`
+  while it is on, and `begin` and `presented` lines while the overview is closed
+  (about 47 kB/s with 3 outputs; capped at 128 MB). The trial turns it on only
+  for its measurements and deletes the log after.
 - **`load.sh` is not in the autostart yet.** That needs the user's OK and a
-  dotfiles commit (§15.4).
+  dotfiles commit (§15.4; `docs/live-trial.md` §10).
 - **Mapped builds pile up.** Every unloaded build stays mapped until the session
   ends (`-z nodelete`): about 600 kB each (T9: a median RSS step of 608 kB per
   reload). This is irrelevant at one load per login, but it adds up in a long
@@ -406,14 +426,23 @@ native/test/smoke.sh "$so"             # about 15 s, own instance smoke-<pid>; e
                                        # OMASPACES_SMOKE_KEEP=1 keeps its instance folder
 native/test/t9_load.sh                 # T9: about 1 min with cached objects, 2.5 min when the
                                        # 21 salted builds compile; --fake, --real, --symgate, --reloads N
-native/test/accept.sh "$so" --quick    # T1-T9 (test/README.md), about 9 min; --full about 19 min
+native/test/accept.sh "$so" --quick    # T1-T9 (test/README.md), about 8 min; --full about 18 min
 native/test/review_regress.sh "$so"    # the hardening round's checks (RV), about 40 s
 native/test/tools/build.sh vkbd lockclient conflog layerclient   # prints the tool folder
 python3 -I native/test/tools/presented.py --selftest
 python3 -I native/test/tools/framediff.py --selftest
 ```
 
-The regression above, by hand:
+On real page flips (the live trial, `docs/live-trial.md` §5; only with the
+user's OK), the verdicts come from the plugin's own timing log:
+
+```sh
+python3 -I native/test/tools/trial_report.py --now          # a mark, before and after each phase
+python3 -I native/test/tools/trial_report.py ~/.local/state/omaspaces/timing.log \
+  --hz 59.951 --from "$a" --to "$b" --kind idle|busy|cold
+```
+
+By hand, in a nested instance:
 
 ```sh
 export HARNESS_INSTANCE=integ
@@ -442,9 +471,19 @@ Tiles in the M1 scene are 426x240 with a gap of 30, and the grid starts at
 
 ## Next steps
 
-1. **Second-VT run (§15.2).** T1 and T8 on real DRM page flips. This answers the
-   absolute latency, the prediction error (O24) and the GPU cost of the blur (O4).
-2. **`accept.sh --full`** on this build (about 19 min).
-3. **After the user's OK:** the live trial (§15.3), then the bind and autostart
-   change in the dotfiles (§15.4-15.6).
-4. **M2:** tile framebuffers (O2, O26), then the rest of the design's plan.
+1. **The user's decisions.**
+   - The second-VT run (§15.2) first, or straight to the live trial. Design
+     §15 puts the second VT first; it has no runbook yet.
+   - The live trial (§15.3), following `docs/live-trial.md`. Each step marked
+     [OK] needs its own OK.
+2. **After the trial:** this file gets the trial's numbers (T1, T8, O24, O4).
+   If they pass and a day of normal use brings no crash and no stuck input
+   (M1-live), the bind and autostart change go into the dotfiles (§15.4-15.6,
+   `docs/live-trial.md` §10, with the release guard).
+3. **Plugin follow-ups for the next build** (each needs a new id and a full
+   rerun):
+   - `toggle()` declining calls made during a key release, so design §5.5's
+     plain bind is safe too;
+   - IN-05.
+4. **M2:** tile framebuffers (O2, O26), GPU timer queries (T8, O4), then the
+   rest of the design's plan.

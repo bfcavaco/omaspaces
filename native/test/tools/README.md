@@ -12,6 +12,7 @@ only read logs and recordings.
 | `lockclient` | ext-session-lock client without a password: locks, logs every key, unlocks on a signal or a timer |
 | `conflog` | xdg-toplevel window that logs configures (including `suspended`), focus, keys, pointer and frame callbacks |
 | `presented.py` | analyses the plugin's `debug_timing` log: presented intervals, key-to-frame latency, delta-e against the curve |
+| `trial_report.py` | the T1, T2, O24 and T8 verdicts from a timing log taken on real page flips, between two marks (the live trial, `native/docs/live-trial.md`) |
 | `framediff.py` | per-region differences between the frames of a recording (ghost and liveness checks) |
 | `framecap` | ext-image-copy-capture of one output: a ring of the last N frames with their presentation times, written as PPM |
 | `s2log` | logs the nested instance's Socket2 events (`openlayer>>`, `omaspaces>>opened`, ...) |
@@ -438,6 +439,48 @@ ms-rounded key times, junk lines) and checks every number against the known
 answer, and the long-interval causes on hand-made renders (one per cause).
 Checked on real plugin logs: the integration run's 20 Alt+Up cycles on 3
 outputs (see `native/docs/status.md`).
+
+## trial_report.py
+
+```
+python3 -I trial_report.py --now                       # a mark: CLOCK_MONOTONIC in ns
+python3 -I trial_report.py LOG [--from NS] [--to NS] [--kind idle|busy|cold] [--hz HZ] [--json]
+```
+
+For timing logs taken on real page flips: the live trial
+(`native/docs/live-trial.md`, §5) or a second-VT session. There a `presented`
+time is a real vblank, so the limits of design §11.2 are judged, which the
+harness cannot do (see "Headless timing" above). Only the log's lines between
+the two marks count, so one log can hold several phases. `--hz` is the
+monitors' refresh rate (default 59.951; the live trial passes `hyprctl -j
+monitors`' value). It is never measured from the log, as `presented.py` would
+without it: frames presented on every other vblank would halve it and double
+every limit. `presented.py` does the frame analysis; this script adds the T8
+numbers and prints one line per check, `PASS`, `FAIL` or `INFO` (nothing to
+judge in the window, or a number with no limit):
+
+| Check | Limit (refresh = 1 / hz) |
+|---|---|
+| `window` | INFO: lines, toggles, opens, keys and outputs in the window |
+| `health` | no `fault`, `broken` or `watchdog` event; cancels and declined toggles listed |
+| `T1-latency-<kind>` | per output, key -> presented frame with e <= 0.95: idle p95 <= 1 refresh + 4 ms (20.7 ms at 59.951 Hz), max <= 2 refreshes + 4 ms (37.4); busy and cold p95 and max <= 2 refreshes + 4 ms; a frame on every output for every opening key |
+| `T1-first-e` | the first frame's e within 10 % of the curve at its presented time |
+| `T2-intervals` | no presented interval over 1.5 refreshes inside the animations (with `presented.py`'s causes) |
+| `T2-delta-e` | e between consecutive presented frames within 10 % of the curve's change |
+| `O24-prediction` | \|predicted - presented\| p95 <= 2 ms per output |
+| `T8-cpu` | the plugin's draw CPU per monitor-frame (`draw ... cpu_us=`): p50 <= 0.5 ms, p99 <= 1.5 ms |
+| `T8-render` | render begin -> post of the outputs, summed per refresh while the overview is up: p99 <= 10 ms |
+| `T8-mosaic` | presented intervals between two frames presented while OPEN: >= 99.5 % at 1 refresh |
+| `render-per-output`, `gpu` | INFO: render times per output; GPU time is not measured (M1 has no timer queries) |
+
+Exit status: 0 nothing failed, 1 a check failed, 2 the log could not be read or
+the window is empty. In the harness `T1-first-e`, `T2-delta-e` and
+`O24-prediction` fail by construction ("presented" is the commit there).
+Checked on the acceptance run's evidence of `57f6883e9865`: on T1's logs it
+gives T1's per-output latencies (idle and busy), and on T8's `backdrop_blur` 1
+logs T8's intervals, mosaic shares and summed render times, to the digit (the
+draw CPU's p99 within 0.5 %: another percentile rule). Also run in a nested dry
+run of the live trial's measurement steps.
 
 ## framediff.py
 

@@ -166,28 +166,34 @@ Rules the tests keep, and pitfalls they work around:
 ## Runs on build 57f6883e9865 (2026-12-08)
 
 The build of the hardening round (`docs/status.md`, "Hardening round"), one
-instance at a time. `accept.sh --quick`: 8 min 7 s, every test PASS. Counts are
-pass / fail / relative and the seconds each test took:
+instance at a time. `accept.sh --quick`: 8 min 7 s; `accept.sh --full` (the
+acceptance run, instances `acceptance-t<n>-<pid>`): 18 min 14 s. Every test
+PASS in both. Counts are pass / fail / relative and the seconds each test took:
 
-| Test | `--quick` |
-|---|---|
-| T1 | 13 / 0 / 4, 29 s |
-| T2 | 4 / 0 / 4, 27 s |
-| T3 | 10 / 0 / 5, 36 s |
-| T4 | 42 / 0 / 0, 36 s |
-| T5 | 19 / 0 / 1, 47 s |
-| T6 | 23 / 0 / 0, 89 s |
-| T7 | 32 / 0 / 0, 171 s |
-| T8 | 3 / 0 / 8, 41 s |
-| T9 | 61 / 0 / 0, 11 s (fake, symgate) |
+| Test | `--quick` | `--full` |
+|---|---|---|
+| T1 | 13 / 0 / 4, 29 s | 13 / 0 / 4, 92 s |
+| T2 | 4 / 0 / 4, 27 s | 5 / 0 / 3, 98 s |
+| T3 | 10 / 0 / 5, 36 s | 10 / 0 / 5, 65 s |
+| T4 | 42 / 0 / 0, 36 s | 42 / 0 / 0, 279 s |
+| T5 | 19 / 0 / 1, 47 s | 19 / 0 / 1, 103 s |
+| T6 | 23 / 0 / 0, 89 s | 23 / 0 / 0, 114 s |
+| T7 | 32 / 0 / 0, 171 s | 32 / 0 / 0, 183 s |
+| T8 | 3 / 0 / 8, 41 s | 3 / 0 / 8, 102 s |
+| T9 | 61 / 0 / 0, 11 s (fake, symgate) | 75 / 0 / 0, 58 s |
 
-On the same build: `smoke.sh` passes; `t9_load.sh` with all three parts, 75 of
-75 checks; `review_regress.sh`, 11 of 11 (on `fcead38d6c1d` its 9 finding
-checks and gap c all fail). Every failure of the dry runs below is fixed: T5's
-handover differs by at most 1 level and the cover by 2 (full-size textures),
-T6's right-hand tiles take clicks, the lone-Alt client keeps its menu closed,
-the pointer leaves at open and focus stays under `follow_mouse` 0, 1 and 2, and
-T7 logs no FS handler error. `--full` has not run on this build.
+T2's `--quick` run counted 3 intervals over 1.5 refreshes in its double presses
+as RELATIVE (slow renders of Hyprland's, the plugin's draw 0.03-0.04 ms); the
+`--full` run had none. The numbers of the `--full` run are in
+`docs/status.md`.
+
+On the same build: `smoke.sh` passes (12 checks); `t9_load.sh` with all three
+parts, 75 of 75 checks; `review_regress.sh`, 11 of 11 (on `fcead38d6c1d` its 9
+finding checks and gap c all fail). Every failure of the dry runs below is
+fixed: T5's handover differs by at most 1 level and the cover by 2 (full-size
+textures), T6's right-hand tiles take clicks, the lone-Alt client keeps its menu
+closed, the pointer leaves at open and focus stays under `follow_mouse` 0, 1 and
+2, and T7 logs no FS handler error.
 
 ## Dry runs (build fcead38d6c1d, 2026-12-08)
 
