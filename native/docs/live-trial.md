@@ -544,7 +544,7 @@ can name windows and files. Then the build stays off (no `load.sh`) until the
 cause is fixed. The fix gets a new id, and that id goes through the harness again
 (`smoke.sh`, `t9_load.sh`, `accept.sh --full`) before another trial.
 
-## 10. After a successful trial: the bind and the autostart **[OK, separately]**
+## 10. After a successful trial: the bind and the autostart **[done 2026-12-08, user OK; dotfiles 8e54e27]**
 
 The design waits a few days of trial use before this step (§15.4-15.6). Each
 change needs its own OK, and they go together into one dotfiles commit.
