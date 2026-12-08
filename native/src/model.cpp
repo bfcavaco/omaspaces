@@ -205,7 +205,10 @@ OMASPACES_NS {
                 tp.radius  = R * (1 - eBig);
                 tp.shadowA = 0.45F * decor;
                 tp.frameA  = tp.active ? decor : 0;
-                tp.wallA   = 1;
+                // The texture as the live path draws it (liveWallDim): 0.9 at the tile's size, 1 full
+                // screen. A big tile that shows the texture (a switch, or the active tile after a
+                // reorder renumbered it, §9.6) keeps the brightness of the frame before.
+                tp.wallA   = 1 - 0.1F * (1 - eBig);
                 bigIdx     = i;
             } else {
                 float z = 1;

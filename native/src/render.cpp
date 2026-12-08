@@ -380,8 +380,9 @@ OMASPACES_NS {
                 const auto& p = it->second.plan;
                 std::format_to(std::back_inserter(out), "  last_plan e={:.5f} drawn={} culled={} scrim={}\n", p.e, p.order.size(), p.culled, p.scrimCovered ? 0 : 1);
                 for (const auto& tp : p.order)
-                    std::format_to(std::back_inserter(out), "  drawn ws={} big={} box={:.1f},{:.1f},{:.1f},{:.1f} r={:.1f} shadow={:.2f} frame={:.2f} grey={:.2f} live_wall={}\n", tp.id,
-                                   tp.big ? 1 : 0, tp.box.x, tp.box.y, tp.box.w, tp.box.h, tp.radius, tp.shadowA, tp.frameA, tp.grey, tp.liveWallpaper ? 1 : 0);
+                    std::format_to(std::back_inserter(out), "  drawn ws={} big={} box={:.1f},{:.1f},{:.1f},{:.1f} r={:.1f} shadow={:.2f} frame={:.2f} grey={:.2f} live_wall={} wall_a={:.3f}\n", tp.id,
+                                   tp.big ? 1 : 0, tp.box.x, tp.box.y, tp.box.w, tp.box.h, tp.radius, tp.shadowA, tp.frameA, tp.grey, tp.liveWallpaper ? 1 : 0,
+                                   tp.liveWallpaper ? 1 - tp.liveWallDim : tp.wallA);
             }
             return out;
         }

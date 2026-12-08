@@ -411,7 +411,7 @@ OMASPACES_NS {
         }
 
         bool settled(const SReorder& r, Time::steady_tp t) {
-            if (!r.lift.done(t))
+            if (!r.lift.done(t) || !r.prevScale.done(t))
                 return false;
             for (int k = 0; k < r.n; ++k)
                 if (!r.dx[k].done(t) || !r.dy[k].done(t))
@@ -448,7 +448,9 @@ OMASPACES_NS {
             for (auto& ref : r.refs)
                 ref.reset();
             resetGlides(r);
-            r.lift = SAnim::constant(1);
+            r.lift       = SAnim::constant(1);
+            r.prevMoving = -1;
+            r.prevScale  = SAnim::constant(0);
             tlog("reorder", "end why={}", why ? why : "?");
         }
 
@@ -681,6 +683,8 @@ OMASPACES_NS {
             }
             r.dx        = ndx;
             r.dy        = ndy;
+            if (r.prevMoving >= lo && r.prevMoving <= hi) // a superseded move's tile, still scaling back
+                r.prevMoving = slotFor(r.prevMoving, r.from, r.to);
             r.moving    = r.to;
             r.committed = true;
             SBoard after;
@@ -777,13 +781,15 @@ OMASPACES_NS {
             return g && g->reorder.phase != EPhase::IDLE;
         }
 
-        bool pressDragged(const SPress& press) {
+        EPickup pressDragged(const SPress& press) {
             auto& r = R();
-            if (g->state != EState::OPEN || r.phase != EPhase::IDLE || locked() || press.button != BTN_LEFT || press.overTop || !press.tile)
-                return true;
+            if (g->state != EState::OPEN || r.phase == EPhase::DRAG || locked() || press.button != BTN_LEFT || press.overTop || !press.tile)
+                return EPickup::DRAGGED;
+            if (r.phase == EPhase::SETTLE && r.pending)
+                return EPickup::LATER; // the commit runs at the next idle and changes the board's ids
             const auto mon = monitorById(press.tile->monitor);
             if (!mon)
-                return true;
+                return EPickup::DRAGGED;
             SBoard b;
             buildBoard(mon, b);
             int from = -1;
@@ -791,16 +797,46 @@ OMASPACES_NS {
                 if (b.tiles[i].id == press.tile->workspace)
                     from = i;
             if (from < 0)
-                return true; // the board changed since the press: M1's rule
-            if (!begin(mon, b, from, from, false))
-                return false;
+                return EPickup::DRAGGED; // the board changed since the press: M1's rule
             const auto now = Time::steadyNow();
-            r.phase        = EPhase::DRAG;
-            r.press        = press.pos;
-            r.pointer      = press.pos;
+            // A move still settling (committed, or nothing to commit: every glide's target is its
+            // tile's own place) is superseded, as QML beginDrag stops settleTimer: on the same
+            // board the tiles keep their glides and the previously moved tile the rest of its
+            // scale's way back; the new tile is picked up where it is drawn now.
+            const bool                   carry = r.phase == EPhase::SETTLE && r.mon == mon->m_id && sameBoard(r, b);
+            std::array<SAnim, kMaxTiles> cdx = r.dx, cdy = r.dy;
+            int                          prevMoving = -1;
+            SAnim                        prevScale  = SAnim::constant(0);
+            if (r.phase == EPhase::SETTLE) {
+                if (from >= b.blockEnd || mergedIds().contains(b.tiles[from].id)) {
+                    ++r.refused; // the settling move goes on untouched
+                    tlog("reorder", "refused why={} mon={} from={} to={} ws={} by_key=0 settling=1", from >= b.blockEnd ? "guest" : "merged", mon->m_id, from, from,
+                         b.tiles[from].id);
+                    return EPickup::REFUSED;
+                }
+                if (carry && !r.byKey && r.moving >= 0 && r.moving != from && !r.lift.done(now)) {
+                    prevMoving = r.moving;
+                    prevScale  = SAnim{.from = r.lift.value(now) - r.natural, .to = 0, .durMs = std::max(0.F, r.lift.durMs - msBetween(r.lift.start, now)), .start = now,
+                                       .kind = ECurve::OUT_CUBIC};
+                }
+                end(carry ? "superseded" : "superseded_elsewhere");
+            }
+            if (!begin(mon, b, from, from, false))
+                return EPickup::REFUSED;
+            Vector2D residual;
+            if (carry) {
+                r.dx         = cdx;
+                r.dy         = cdy;
+                r.prevMoving = prevMoving;
+                r.prevScale  = prevScale;
+                residual     = {cdx[from].value(now), cdy[from].value(now)};
+            }
+            r.phase   = EPhase::DRAG;
+            r.press   = press.pos - residual; // drawn at its place plus pointer - press: where it is now
+            r.pointer = press.pos;
             // The lift starts at the scale the tile is drawn at now (its selection zoom).
-            const auto& f  = frameOf(mon);
-            r.natural      = 1;
+            const auto& f = frameOf(mon);
+            r.natural     = 1;
             if (const STilePlan* tp = drawnTile(f, from); tp && f.plan.layout.tileW > 0)
                 r.natural = static_cast<float>(tp->box.w / f.plan.layout.tileW);
             r.lift = SAnim{.from = r.natural, .to = kLift, .durMs = dur(kLiftMs), .start = now, .kind = ECurve::OUT_BACK};
@@ -808,9 +844,9 @@ OMASPACES_NS {
             // QML beginDrag(): the tile becomes the selection.
             select(SSelection{.monitor = mon->m_id, .workspace = b.tiles[from].id, .lastIndex = from, .shown = true}, now);
             setCursor("grabbing");
-            tlog("reorder", "drag mon={} from={} ws={} n={} block_end={} z0={:.3f}", r.mon, from, b.tiles[from].id, b.n, b.blockEnd, r.natural);
+            tlog("reorder", "drag mon={} from={} ws={} n={} block_end={} z0={:.3f} carried={}", r.mon, from, b.tiles[from].id, b.n, b.blockEnd, r.natural, carry ? 1 : 0);
             g_pHyprRenderer->damageMonitor(mon);
-            return true;
+            return EPickup::DRAGGED;
         }
 
         bool pointerMoved(const Vector2D& global) {
@@ -931,11 +967,36 @@ OMASPACES_NS {
         }
 
         std::optional<Time::steady_tp> onClose() {
-            abort("close");
-            const auto& r = R();
+            auto& r = R();
+            if (r.phase == EPhase::DRAG || (r.phase == EPhase::SETTLE && r.pending)) {
+                // No commit at a close: the drag or the queued commit is dropped, and the tiles
+                // glide home during CLOSING rather than jump there on its first frame.
+                ++r.aborts;
+                tlog("reorder", "abort why=close phase={} pending={} committed={} glide=1", phaseName(r.phase), r.pending ? 1 : 0, r.committed ? 1 : 0);
+                const auto mon = monitorById(r.mon);
+                if (!mon)
+                    end("close");
+                else {
+                    r.commitLater.reset();
+                    r.pending      = false;
+                    const auto now = Time::steadyNow();
+                    const SLayout L = layoutOf(mon, r.n);
+                    r.to            = r.from;
+                    if (r.phase == EPhase::DRAG)
+                        settleDragged(r, L, now); // home, back to its own zoom
+                    retargetGlides(r, L, now);
+                    g_pHyprRenderer->damageMonitor(mon);
+                }
+            } // a settling move (committed, or nothing to commit) glides on
+
             if (r.coverUntil && *r.coverUntil > Time::steadyNow())
                 return r.coverUntil;
             return std::nullopt;
+        }
+
+        void onClosed() {
+            if (g && R().phase != EPhase::IDLE)
+                end("closed");
         }
 
         void exit() noexcept {
@@ -954,6 +1015,10 @@ OMASPACES_NS {
             auto& r = R();
             if (r.phase == EPhase::IDLE || mon->m_id != r.mon)
                 return;
+            if (g->state != EState::OPEN && g->state != EState::CLOSING) { // reopened while it closed
+                end("reopened");
+                return;
+            }
             if (!sameBoard(r, f.board)) { // a workspace came, went or was renumbered by someone else
                 abort("board changed");
                 return;
@@ -962,15 +1027,24 @@ OMASPACES_NS {
                 end("settled"); // every offset is 0 and the scale its own: nothing changes on screen
                 return;
             }
-            auto&         p      = f.plan;
-            const SLayout L      = p.layout;
-            int           moving = -1;
+            auto&         p       = f.plan;
+            const SLayout L       = p.layout;
+            const bool    closing = g->state == EState::CLOSING;
+            int           moving  = -1;
             for (size_t i = 0; i < p.order.size(); ++i) {
                 STilePlan& tp = p.order[i];
                 const int  k  = tp.index;
                 if (k < 0 || k >= r.n)
                     continue;
-                if (k == r.moving) {
+                if (k == r.moving && closing) {
+                    // Gliding home while the close moves the boxes (onClose): planFrame's box, our
+                    // offset, and what is left of the lift relative to the zoom it returns to.
+                    if (!r.byKey && r.natural > 0) {
+                        const float zr = r.lift.value(t) / r.natural;
+                        tp.box         = scaledAbout(tp.box, zr);
+                        tp.radius *= zr;
+                    }
+                } else if (k == r.moving) {
                     moving = static_cast<int>(i);
                     if (r.phase == EPhase::DRAG && L.tileW > 0) // planFrame's own zoom: where it goes back to when released
                         r.natural = static_cast<float>(tp.box.w / L.tileW);
@@ -983,10 +1057,17 @@ OMASPACES_NS {
                         continue;
                     }
                 }
+                if (k == r.prevMoving && !r.prevScale.done(t) && L.tileW > 0 && tp.box.w > 0) {
+                    const double z0 = tp.box.w / L.tileW; // its own zoom now; the superseded lift's rest on top
+                    const double zr = (z0 + r.prevScale.value(t)) / z0;
+                    tp.box          = scaledAbout(tp.box, zr);
+                    tp.radius *= static_cast<float>(zr);
+                }
                 tp.box.x += r.dx[k].value(t);
                 tp.box.y += r.dy[k].value(t);
             }
-            // The moving tile above everything (QML z 20).
+            // The moving tile above everything (QML z 20); while closing, planFrame's order (the
+            // growing tile on top).
             if (moving >= 0 && moving + 1 < static_cast<int>(p.order.size()))
                 std::rotate(p.order.begin() + moving, p.order.begin() + moving + 1, p.order.end());
         }

@@ -13,7 +13,10 @@
 //   - release: the tile glides into its place, back to its zoom, and the move commits;
 //   - Escape cancels the drag only (the tiles glide back, the overview stays OPEN), Alt+Up closes
 //     without a commit, every other key is swallowed;
-//   - Shift+arrows move the selected tile one place (a row for Up/Down), with the same glide.
+//   - Shift+arrows move the selected tile one place (a row for Up/Down), with the same glide; a
+//     held Shift+arrow repeats, each repeat ignored while the previous move settles (QML shift());
+//   - a tile can be picked up while the previous move settles (QML beginDrag stops the settle):
+//     the tiles still gliding keep their glides, the previously moved tile its scale's way back.
 // Not movable and never targets: guests (other blocks' workspaces shown on this board) and the ids
 // Omarchy recorded as merged ($XDG_STATE_HOME/omarchy/monitors/workspaces-merged, read-only, at
 // the start of each move); a move that would shift a merged id is not a target either. A refused
@@ -30,9 +33,11 @@
 // active workspace got a new id shows the wallpaper texture in its active tile from that frame on,
 // and a close is held past bfcavaco.background's slide (the M1 cover, §9.4).
 //
-// Every close, cancel, lock, unload, monitor change and config reload ends a move at once without
-// a commit (a pending commit is dropped). The press's release stays taken (input.cpp), so no client
-// ever sees it.
+// A close never commits: a drag or a queued commit is dropped and the tiles glide home during
+// CLOSING (no snap); a move that already settles (committed, or nothing to commit) glides on. The
+// move ends when its glides are done, or at CLOSED. Every cancel, lock, unload, monitor change and
+// config reload ends a move at once without a commit (a pending commit is dropped). The press's
+// release stays taken (input.cpp), so no client ever sees it.
 #pragma once
 
 #include "common.hpp"
@@ -66,6 +71,8 @@ OMASPACES_NS {
         Vector2D                               press;   // global, where the button went down
         Vector2D                               pointer; // global, the latest position
         SAnim                                  lift;    // the moving tile's scale
+        int                                    prevMoving = -1; // a superseded move's tile (a pick-up while it settled) ...
+        SAnim                                  prevScale;       // ... and what is left of its lift: added to its own zoom, to 0
         float                                  natural = 1; // its own zoom as planFrame draws it (the scale it returns to)
         std::array<SAnim, kMaxTiles>           dx, dy;  // per board index: offset from its grid place (logical px)
         Hyprutils::Animation::CBezierCurve     glide;   // 0.23,1,0.32,1
@@ -84,10 +91,14 @@ OMASPACES_NS {
         // Load: the glide curve.
         void init();
 
-        // input.cpp, pointer motion while held: a press that just went past the click threshold
-        // (picked up if allowed). False if reorder refused its tile (a guest, a merged id): the
-        // press then stays a click candidate (M1's rule, no lift). True otherwise.
-        bool pressDragged(const SPress& press);
+        // input.cpp, pointer motion while held: a press that just went past the click threshold.
+        enum class EPickup : uint8_t {
+            DRAGGED, // picked up, or not a pick-up at all (M1's rule: a dragged press is no click)
+            REFUSED, // a tile reorder refuses (a guest, a merged id): no lift, still a click candidate
+            LATER,   // the previous move's commit is queued: try again at the next motion
+        };
+        EPickup pressDragged(const SPress& press);
+
         // The drag's motion. True while a move is under way (no hover).
 
         bool pointerMoved(const Vector2D& global);
@@ -106,8 +117,12 @@ OMASPACES_NS {
         // it only changes our state.
         void abort(const char* why);
 
-        // A close starts (beginClose): ends any move and returns the cover the last commit needs.
+        // A close starts (beginClose): drops a drag or a queued commit (the tiles glide home), lets
+        // a settling move glide on, and returns the cover the last commit needs.
         std::optional<Time::steady_tp> onClose();
+
+        // CLOSED (state.cpp finish): whatever still glides ends. Not an abort.
+        void onClosed();
 
         // Unload: abort and drop the tracked doLaters.
         void exit() noexcept;

@@ -310,7 +310,7 @@ The M1 gaps closed in the same round:
   the hyprctl command and the bus event. T9 checks the counts of every build
   it unloads: nothing stays registered.
 
-## Reorder, M3a (branch `worktree-wf_4c6c9302-cf4-3`, build `a5f2ce8a5ef6`)
+## Reorder, M3a (branch `worktree-wf_4c6c9302-cf4-3`, build `67cd90d1e500`)
 
 Drag-to-reorder and Shift+arrows in the native overview (design §9.6), committed
 by renumbering workspaces with `Config::Actions::changeWorkspaceID`. Delete stays
@@ -323,9 +323,41 @@ the drag only and the overview stays open; Alt+Up during a drag closes without
 a reorder; every other key during a drag is swallowed; guests and Omarchy's
 merged ids are neither movable nor passable, and their press stays a click;
 a drop over a gap or off the board keeps the last target (QML); the plugin
-rewrites `workspace-backgrounds.json` (atomic, unknown fields kept).
+rewrites `workspace-backgrounds.json` (atomic, unknown fields kept). D12 (the
+keys during a drag) differs from QML and waits for the user's OK.
 
-T11 (`test/t11_reorder.sh`, 28 checks) on `a5f2ce8a5ef6`: 27 pass, 1 relative.
+Fixes after the review of `4ea1651` (build `67cd90d1e500`, design §9.6):
+
+- The renumbered active tile no longer brightens at the renames: the texture
+  that replaces the live layer was drawn at α 1 instead of the live path's
+  0.9 (a 10 % step on every reorder that renumbered the active workspace). A
+  big tile's texture now follows 1 − 0.1·(1 − e), which also makes M1's
+  switch-close continuous. The dump's `drawn` lines carry `wall_a`.
+- A tile pressed and dragged while the previous move settles (within 200 ms
+  of a drop or a Shift+arrow) is picked up, as in QML; before, the whole
+  gesture was lost (no lift, and the release was not even a click). The
+  tiles keep their glides and the previously moved tile its scale's way back.
+- A close while the tiles glide (the double Escape: cancel, then close; or a
+  close right after a drop) lets them glide on during CLOSING instead of
+  snapping them home on its first frame (about 110 px in the review's
+  capture). A drag or a queued commit at a close is dropped and glides home.
+- A held Shift+arrow moves the tile again after each settle (QML gets Qt's
+  auto-repeat); before, it moved once.
+- Not changed: a move that turns an extra tile into a placeholder still
+  shrinks the board in one step after the commit (as QML; design §9.6, known
+  effects), and D12.
+
+T11 (`test/t11_reorder.sh`, 34 checks) on `67cd90d1e500`: 34 pass, drag-frames
+against the second before (other agents shared the GPU; two earlier runs that
+overlapped this round's T6 and T7 gave it RELATIVE, with slow frames spread evenly
+and none next to the commit). Interleaved with it, the same T11 on
+`a5f2ce8a5ef6` fails exactly the four new checks: drag-active-pixels (1.13 %
+of the active tile's pixels changed at the renames, +0.24 levels on average;
+0.01 % and −0.002 with the fix), drag-in-settle, close-in-settle and
+shift-repeat; its drag-frames was RELATIVE with the same worst intervals over
+the drop (33.0-34.1 ms against 32.8-33.2 ms). `8e5ff2a14a37`, the same
+sources but for the superseded tile's index remap at a commit, passed all 34
+too. The earlier 28 checks on `a5f2ce8a5ef6`: 27 pass, 1 relative.
 
 - A click and a press-release 8 px apart still switch; no drag starts.
 - Mid-drag, the dragged tile is drawn last at 0.92 of a tile, centred under
@@ -363,6 +395,17 @@ T11 (`test/t11_reorder.sh`, 28 checks) on `a5f2ce8a5ef6`: 27 pass, 1 relative.
 - Alt+Up, NESTED-1 removed and an unload, each mid-drag: no event, no crash,
   no button left taken, nothing of ours left registered after the unload; a
   reload then switches by click.
+- (`67cd90d1e500`) The active tile's pixels at place 1 are the same in the
+  frames before and after the renames (framecap). One gesture that drops a
+  tile and 100 ms later drags another: both commit, the second picked up with
+  the glides carried, every window where the two moves put it. Escape then
+  Escape 70 ms later: SETTLE still 50 ms into CLOSING, the glide ends 130 ms
+  into the close, no abort, no event. Shift+Right held 1.5 s: 4 shifts, each
+  committed, the selection on index 4.
+
+Regressions on `67cd90d1e500`: smoke.sh PASS; T4 --quick 42 of 42; T6 --quick
+23 of 23; T7 --quick 32 of 32; review_regress.sh 11 of 11 (RR-01: 48 source
+draws). smoke.sh and T4, T6, T7 the same on `8e5ff2a14a37`.
 
 Regressions on `a5f2ce8a5ef6` (other agents' instances running at the same
 time): T4 --quick 42 of 42; T6 --quick 23 of 23;
@@ -372,6 +415,10 @@ its second, want 30) under contention; in interleaved runs with the baseline
 `57f6883e9865` both builds drew 31-33 and passed (RR-01 drags no tile).
 
 Open for M3a:
+
+- D12 needs the user's OK (design §8.5): Escape mid-drag cancels the drag and
+  keeps the overview open, Return mid-drag is swallowed; QML closes (Escape)
+  or switches (Return), and lands the move at the release.
 
 - The Quickshell model probe of the O17 review (a nested Quickshell reading
   Hyprland.workspaces and toplevels) is not part of T11 yet; the review's own

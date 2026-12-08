@@ -31,6 +31,10 @@
 #                        (the plugin's predicted times): none over 1.5 refreshes, or none slower
 #                        than the same output's worst in the second before (mid-drag, no commit:
 #                        other instances share the GPU); RELATIVE otherwise
+#   drag-active-pixels   NESTED-1's active tile (11 -> 12, at place 1 throughout) over the commit:
+#                        the texture that replaces the live layer has the same pixels (the 0.9
+#                        wallpaper, no brightness step), framecap frames before and after (the
+#                        tile's left quarter left out: the dropped tile's zoom and shadow pass)
 #   drag-flip            framecap of NESTED-1 (clients frozen) over the drop and the glide: no
 #                        frame that differs from both neighbours while they match each other (a
 #                        one-frame flip or ghost at the renames), and the picture settles: the
@@ -52,6 +56,15 @@
 #                        crash; the release is swallowed; the output comes back
 #   unload-mid-drag      the build unloaded mid-drag: no changeworkspaceid, its unload counts
 #                        show nothing of ours left, no button left pressed in Hyprland; loaded again
+#   drag-in-settle       one gesture: index 2 dropped on index 0, then 100 ms later (the tiles still
+#                        gliding) index 3 picked up and dropped on index 1: both moves commit, the
+#                        second picked up with the first's glides carried (QML beginDrag stops the
+#                        settle); the windows where the two moves put them
+#   close-in-settle      Escape mid-drag, Escape 70 ms later: the close starts with the tiles still
+#                        gliding home (SETTLE in CLOSING), the glide ends 60 ms or more into the close
+#                        (settled or closed), no abort, no changeworkspaceid
+#   shift-repeat         Shift+Right held 1.5 s: at least 3 shifts (one per settle), each committed,
+#                        the selection follows
 #   clean, health        the dump is clean after each close; no crash, no fault
 # Evidence in $EV: s2.log, lua-events.log, geometry and workspace lists per case, dumps,
 # framecap frames (fc/), json-*.txt.
@@ -319,6 +332,51 @@ PY
   read -r nf nside nflip settled fwhy < "$EV/flip.txt"
   acc_check drag-flip "$([[ $nf -ge 8 && $nside -ge 3 && $nflip == 0 ]] && python3 -c "import sys; sys.exit(0 if float('$settled') == 0 else 1)"; echo $?)" \
     "$nf frames of NESTED-1 over the drop, at least $nside on each side of the renames (want 3); $nflip one-frame flips ($fwhy); last two frames differ by mean $settled (want 0)"
+  # the active tile (11, renumbered 12) stays at place 1 over the commit: its pixels (the
+  # wallpaper around its windows) may not change when the live layer gives way to the texture
+  # (the texture at the live path's 0.9, not 1: no brightness step at the renames)
+  read -r _ _ gx gy gw gh <<< "$(awk '/^monitor id=/ { on = ($3 == "name=NESTED-1") } on && $1 == "tile" && $2 == "index=1" { for (i = 3; i <= NF; i++) if ($i ~ /^mosaic=/) { gsub(/mosaic=|,/, " ", $i); print "x x" $i } }' "$EV/dump-mid-drag.txt")"
+  python3 -I - "$EV/fc" "${tcommit:-0}" "$gx,$gy,$gw,$gh" > "$EV/active-pixels.txt" <<'PY'
+import sys
+d, tc = sys.argv[1], int(sys.argv[2])
+x, y, w, h = (int(round(float(v))) for v in sys.argv[3].split(","))
+# inside the tile's edge, without its left quarter: the dropped tile (place 0) passes there at its
+# selection zoom with the lift's overshoot and its shadow while it glides home
+x, y, w, h = x + w // 4, y + 1, w - w // 4 - 1, h - 2
+def ppm(path):
+    data = open(path, "rb").read()
+    parts, i = [], 0
+    while len(parts) < 4:
+        while data[i:i + 1].isspace(): i += 1
+        j = i
+        while not data[j:j + 1].isspace(): j += 1
+        parts.append(data[i:j]); i = j
+    return int(parts[1]), data[i + 1:]
+def diff(a, b):  # fraction of pixels changed by more than 4 levels per channel, mean signed change
+    W, pa = ppm(a); _, pb = ppm(b)
+    n = ch = sgn = 0
+    for row in range(y, y + h):
+        o = (row * W + x) * 3
+        sa, sb = pa[o:o + w * 3], pb[o:o + w * 3]
+        for i in range(0, len(sa), 3):
+            v = (sb[i] + sb[i + 1] + sb[i + 2]) - (sa[i] + sa[i + 1] + sa[i + 2])
+            n += 1; sgn += v; ch += abs(v) > 12
+    return ch / n, sgn / n / 3
+rows = [l.split() for l in open(d + "/frames.tsv").read().splitlines() if l and not l.startswith("seq")]
+pre = [r for r in rows if int(r[1]) < tc - 20000000]
+post = [r for r in rows if int(r[1]) > tc]
+if not pre or not post or w <= 0:
+    print("bad - - no frames on both sides of the commit (%d before, %d after) or no box" % (len(pre), len(post))); sys.exit()
+a = d + "/" + pre[-1][-1].rsplit("/", 1)[-1]
+worst = (0.0, 0.0, "-")
+for r in post[:2] + post[-1:]:
+    c, sg = diff(a, d + "/" + r[-1].rsplit("/", 1)[-1])
+    if c >= worst[0]: worst = (c, sg, r[0])
+print("%s %.4f %.3f frame %s against %s" % ("ok" if worst[0] < 0.002 and abs(worst[1]) < 0.05 else "bad", worst[0], worst[1], worst[2], pre[-1][0]))
+PY
+  read -r apv apc aps awhy < "$EV/active-pixels.txt"
+  acc_check drag-active-pixels "$([[ $apv == ok ]]; echo $?)" \
+    "NESTED-1's active tile at place 1 ($gx,$gy ${gw}x$gh) over the commit: $apc of its pixels changed, mean change $aps levels ($awhy; want under 0.002 and 0.05: the bug was 0.011, +0.24)"
 else
   acc_fail drag-flip "framecap wrote no frames (see $EV/fc.log)"
 fi
@@ -508,6 +566,69 @@ s=$(acc_waitstate CLOSED 3); sleep 0.3
 a=$(acc_active_ws NESTED-1)
 acc_check click-after-unload "$([[ $s == CLOSED && $a == 13 ]]; echo $?)" "after the reload, a click on tile 13: state $s, NESTED-1 shows $a (want 13)"
 cleancheck clean-after-click
+
+# ---- drag-in-settle, close-in-settle, shift-repeat -------------------------------------------------
+wsat() { awk -v k="$1" '/^monitor id=/ { on = ($3 == "name=NESTED-1") } on && $1 == "tile" && $2 == "index=" k { print substr($3, 4); exit }' <(acc_dump); }
+open_ov
+geom > "$EV/geom-before-settle.txt"
+d0=$(rfield drags); c0=$(rfield commits); f0=$(rfield failures); t0=$(acc_now)
+read -r ax ay <<< "$(center "$(wsat 2)")"; read -r bx by <<< "$(center "$(wsat 0)")"
+read -r cx cy <<< "$(center "$(wsat 3)")"; read -r ex ey <<< "$(center "$(wsat 1)")"
+# one gesture: index 2 onto index 0 (released after a short hold), then 100 ms later, while the
+# tiles still glide (SETTLE), index 3 pressed and dragged onto index 1
+args=(abs "$ax" "$ay" "$LW" "$LH" sleep 200 down sleep 60)
+for i in $(seq 10); do args+=(rel $(( (bx - ax) * i / 10 - (bx - ax) * (i - 1) / 10 )) $(( (by - ay) * i / 10 - (by - ay) * (i - 1) / 10 )) sleep 30); done
+args+=(sleep 250 up sleep 100 abs "$cx" "$cy" "$LW" "$LH" down)
+for i in $(seq 10); do args+=(sleep 30 rel $(( (ex - cx) * i / 10 - (ex - cx) * (i - 1) / 10 )) $(( (ey - cy) * i / 10 - (ey - cy) * (i - 1) / 10 ))); done
+args+=(sleep 300 up sleep 60)
+ptr "${args[@]}" > /dev/null 2>&1
+sleep 0.8
+geom > "$EV/geom-after-settle.txt"
+carried=$(acc_tl_since "$t0" | awk '$2 == "reorder" && $3 == "drag" && / carried=1/' | wc -l)
+sd=$(python3 -I - "$EV/geom-before-settle.txt" "$EV/geom-after-settle.txt" <<'PY'
+import sys
+want = {"11": "13", "12": "14", "13": "11", "14": "12"}   # [a b c d e] -> [c a b d e] -> [c d a b e]
+b = {l.split()[0]: l.split()[1:] for l in open(sys.argv[1])}
+a = {l.split()[0]: l.split()[1:] for l in open(sys.argv[2])}
+bad = []
+for c, (ws, at, size) in b.items():
+    w = ws.split("=")[1]
+    if c not in a or a[c][0] != "ws=" + want.get(w, w) or a[c][1:] != [at, size]: bad.append("%s %s -> %s" % (c, " ".join([ws, at, size]), " ".join(a.get(c, ["gone"]))))
+print("ok" if not bad else "bad " + ", ".join(bad))
+PY
+)
+acc_check drag-in-settle "$([[ $sd == ok && $(rfield drags) == $((d0 + 2)) && $(rfield commits) == $((c0 + 2)) && $(rfield failures) == "$f0" && $carried == 1 && $(acc_state) == OPEN && $(ifield taken_buttons) == 0 ]]; echo $?)" \
+  "a drag 100 ms after a drop (the first move still gliding): drags $d0 -> $(rfield drags) (want +2), commits $c0 -> $(rfield commits) (want +2), picked up with the glides carried: $carried (want 1); windows $sd; taken_buttons=$(ifield taken_buttons)"
+# Escape mid-drag, then Escape 70 ms later (the natural double Escape): the close starts while the
+# tiles glide home, and they glide on during CLOSING (no jump on its first frame, no abort)
+a0=$(rfield aborts); t0=$(acc_now)
+read -r fx fy <<< "$(center "$(wsat 1)")"; read -r tx ty <<< "$(center "$(wsat 3)")"
+drag "$fx" "$fy" "$tx" "$ty" 12 900
+sleep 0.9
+kb Escape 70 Escape > /dev/null 2>&1
+sleep 0.05; ph=$(rfield phase); st=$(acc_state)
+acc_waitstate CLOSED 3 > /dev/null
+wait "$DRAGPID"; sleep 0.4
+gl=$(acc_tl_since "$t0" | awk '$2 == "state" && /to=CLOSING/ && !tc { tc = $1 } $2 == "reorder" && $3 == "end" && tc && !te { te = $1; why = $4 }
+  END { printf "%s %.0f", why ? substr(why, 5) : "-", tc && te ? (te - tc) / 1e6 : -1 }')
+read -r gwhy gms <<< "$gl"
+nc=$(ncwid "$t0")
+acc_check close-in-settle "$([[ $ph == SETTLE && $st == CLOSING && ( $gwhy == settled || $gwhy == closed ) && $gms -ge 60 && $(rfield aborts) == "$a0" && $nc == 0 && $(rfield phase) == IDLE ]]; echo $?)" \
+  "Escape then Escape 70 ms later: 50 ms into the close phase $ph, state $st (want SETTLE, CLOSING); the glide ended ($gwhy) $gms ms into the close (want at least 60); aborts $a0 -> $(rfield aborts); changeworkspaceid $nc"
+cleancheck clean-after-settle
+# a held Shift+Right moves the tile again after each settle (QML gets Qt's auto-repeat)
+open_ov
+kb Home > /dev/null 2>&1; sleep 0.3
+s0=$(rfield shifts); c0=$(rfield commits); t0=$(acc_now)
+kb press:shift+right 1500 release:shift+right > /dev/null 2>&1
+sleep 0.6
+ns=$(( $(rfield shifts) - s0 )); ncm=$(( $(rfield commits) - c0 ))
+nr=$(acc_tl_since "$t0" | awk '$2 == "repeat" && / action=shift_right/' | wc -l)
+sl=$(acc_dump | grep -a '^selection ')
+acc_check shift-repeat "$([[ $ns -ge 3 && $ncm == "$ns" && $nr -ge 3 && $(acc_field index "$sl") == "$ns" && $(acc_state) == OPEN ]]; echo $?)" \
+  "Shift+Right held 1.5 s on index 0: $ns shift(s) (want at least 3), $ncm commit(s), $nr repeat(s); the selection at index $(acc_field index "$sl") (want $ns)"
+close_ov
+cleancheck clean-after-repeat
 
 acc_health health
 acc_done

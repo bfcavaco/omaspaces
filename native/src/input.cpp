@@ -87,12 +87,12 @@ OMASPACES_NS {
                     if (alt)
                         return {.what = EKey::CLOSE}; // QML; normally the Alt+Up bind runs first
                     if (shift)
-                        return {.what = EKey::SHIFT, .dy = -1};
+                        return {.what = EKey::SHIFT, .repeats = true, .dy = -1};
                     return {.what = EKey::MOVE, .move = EMove::UP, .repeats = true};
                 case XKB_KEY_Down:
                 case XKB_KEY_KP_Down:
                     if (shift)
-                        return {.what = EKey::SHIFT, .dy = 1};
+                        return {.what = EKey::SHIFT, .repeats = true, .dy = 1};
                     return {.what = EKey::MOVE, .move = EMove::DOWN, .repeats = true};
                 case XKB_KEY_Left:
                 case XKB_KEY_KP_Left:
@@ -102,7 +102,7 @@ OMASPACES_NS {
                     if (alt)
                         return {.what = EKey::MOVE, .move = right ? EMove::MON_RIGHT : EMove::MON_LEFT, .repeats = true};
                     if (shift)
-                        return {.what = EKey::SHIFT, .dx = static_cast<int8_t>(right ? 1 : -1)};
+                        return {.what = EKey::SHIFT, .repeats = true, .dx = static_cast<int8_t>(right ? 1 : -1)};
                     return {.what = EKey::MOVE, .move = right ? EMove::RIGHT : EMove::LEFT, .repeats = true};
                 }
                 case XKB_KEY_Home:
@@ -177,13 +177,16 @@ OMASPACES_NS {
             // As a client would: the key again, with the modifiers held now.
             const auto       mods = g_pInputManager->getModsFromAllKBs();
             const SKeyAction a    = actionFor(symOf(in.repeatCode, kb, mods).sym, mods);
-            if (a.what != EKey::MOVE || !a.repeats) {
+            if ((a.what != EKey::MOVE && a.what != EKey::SHIFT) || !a.repeats) {
                 stopRepeat();
                 return;
             }
             ++in.repeats;
-            tlog("repeat", "code={} action={}", in.repeatCode, moveName(a.move));
-            actions::move(a.move, Time::steadyNow());
+            tlog("repeat", "code={} action={}", in.repeatCode, actionName(a));
+            if (a.what == EKey::SHIFT)
+                reorder::shift(a.dx, a.dy); // ignored while the previous move settles, as QML shift()
+            else
+                actions::move(a.move, Time::steadyNow());
             self->updateTimeout(std::chrono::milliseconds(repeatIntervalMs(kb)));
         }
 
@@ -262,6 +265,8 @@ OMASPACES_NS {
                 case EKey::SHIFT:
                     ++in.keysActed;
                     reorder::shift(a.dx, a.dy);
+                    if (a.repeats && openish()) // held, it moves the tile again after each settle (QML gets Qt's auto-repeat)
+                        startRepeat(e.keycode, kb);
                     return;
             }
         }
@@ -332,10 +337,11 @@ OMASPACES_NS {
             if (in.press && !in.press->dragged && !in.press->refused && std::abs(p.x - in.press->pos.x) + std::abs(p.y - in.press->pos.y) > clickSlop()) {
                 // Past the click threshold the tile is picked up (M3a). A tile reorder refuses
                 // (a guest, a merged id) does not lift and the press stays a click (§9.6).
-                if (reorder::pressDragged(*in.press))
-                    in.press->dragged = true;
-                else
-                    in.press->refused = true;
+                switch (reorder::pressDragged(*in.press)) {
+                    case reorder::EPickup::DRAGGED: in.press->dragged = true; break;
+                    case reorder::EPickup::REFUSED: in.press->refused = true; break;
+                    case reorder::EPickup::LATER: break; // the previous move's commit first: again at the next motion
+                }
             }
             if (reorder::pointerMoved(p)) // a move under way: no hover (QML pointerWatch)
                 return;

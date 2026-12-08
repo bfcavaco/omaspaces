@@ -54,6 +54,7 @@ OMASPACES_NS {
         // comes first drops them. The state is CLOSED at once either way, so nothing more is drawn.
         void finish(bool inlineEffects) {
             enter(EState::CLOSED);
+            reorder::onClosed(); // a glide still under way ends with the drawing
             g->closedAt      = Time::steadyNow();
             g->closedPending = true;
             g->closedLater.reset();
@@ -94,8 +95,9 @@ OMASPACES_NS {
             g->watchdog->updateTimeout(std::chrono::milliseconds(100));
         }
 
-        // M3a: a close ends any reorder at once without a commit, and waits for the cover the last
-        // commit asked for (bfcavaco.background's slide after an id change, reorder.hpp).
+        // M3a: a close never commits a reorder (its tiles glide home or on during CLOSING), and waits
+        // for the cover the last commit asked for (bfcavaco.background's slide after an id change,
+        // reorder.hpp).
         void closeReorder() {
             if (const auto cover = reorder::onClose(); cover && (!g->coverUntil || *cover > *g->coverUntil))
                 g->coverUntil = cover;
