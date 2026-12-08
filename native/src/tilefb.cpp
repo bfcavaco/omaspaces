@@ -6,7 +6,9 @@
 #include <hyprland/src/render/pass/SurfacePassElement.hpp>
 #include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
 #include <hyprland/src/desktop/rule/layerRule/LayerRuleApplicator.hpp>
+#include <hyprland/src/animation/AnimationManager.hpp>
 #include <GLES3/gl32.h>
+#include <unordered_set>
 #include "access.hpp"
 #include "state.hpp"
 #include "guard.hpp"
@@ -84,6 +86,45 @@ OMASPACES_NS {
             bool noShare(const PHLWINDOW& w) {
                 return w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault();
             }
+            bool noShare(const PHLLS& ls) {
+                return ls && ls->m_ruleApplicator && ls->m_ruleApplicator->noScreenShare().valueOrDefault();
+            }
+
+            // Windows with a running animation (position, size, alpha, dim, border colour and
+            // angle, shadow: every animated variable Hyprland made for the window or one of its
+            // decorations), collected once per decide(). Their tiles' stamps change on every
+            // frame while it runs, so the busy-tile re-render (hz-capped) follows it, and the
+            // stamp of the settled state differs from the last one rendered, so one more render
+            // shows the end state. The rest of the stamp quantises the box and leaves the
+            // border out: a picture rendered on the event's first frame stayed at that state
+            // (review rvbpic: a focus fade or a move froze for the whole opening).
+            std::unordered_set<const void*> g_busy;
+            uint64_t                        g_busyTick = 0;
+
+            void collectBusy() {
+                g_busy.clear();
+                ++g_busyTick;
+                const auto& m = Animation::mgr();
+                if (!m)
+                    return;
+                for (const auto& wv : m->m_vActiveAnimatedVariables) {
+                    // the variables are owned by unique pointers: read through the weak one, never lock() it
+                    if (wv.expired())
+                        continue;
+                    auto* v = wv.get();
+                    if (!v || !v->isBeingAnimated())
+                        continue;
+                    PHLWINDOW w;
+                    switch (v->m_Type) {
+                        case AVARTYPE_FLOAT: w = static_cast<CAnimatedVariable<float>*>(v)->m_Context.pWindow.lock(); break;
+                        case AVARTYPE_VECTOR: w = static_cast<CAnimatedVariable<Vector2D>*>(v)->m_Context.pWindow.lock(); break;
+                        case AVARTYPE_COLOR: w = static_cast<CAnimatedVariable<CHyprColor>*>(v)->m_Context.pWindow.lock(); break;
+                        default: break;
+                    }
+                    if (w)
+                        g_busy.insert(w.get());
+                }
+            }
 
             Vector2D storedSize(const PHLMONITOR& mon, const SFramePlan& p) {
                 return Vector2D{std::max(1.0, std::round(p.layout.tileW * mon->m_scale * 2)), std::max(1.0, std::round(p.layout.tileH * mon->m_scale * 2))};
@@ -103,7 +144,10 @@ OMASPACES_NS {
                     mix(h, q(ls->m_geometry.y, 1));
                     mix(h, q(ls->m_geometry.w, 1));
                     mix(h, q(ls->m_geometry.h, 1));
-                    if (ls->m_ruleApplicator && ls->m_ruleApplicator->blur().valueOrDefault())
+                    const bool lb = ls->m_ruleApplicator && ls->m_ruleApplicator->blur().valueOrDefault();
+                    mix(h, lb); // a rule change takes the snapshot again (its blurred flag follows)
+                    mix(h, noShare(ls));
+                    if (lb)
                         blurred = true;
                 }
                 return h;
@@ -162,6 +206,8 @@ OMASPACES_NS {
                         mix(h, w->mapped());
                         mix(h, noShare(w));
                         mix(h, std::hash<std::string>{}(w->metadata().title()));
+                        if (g_busy.contains(w.get()))
+                            mix(h, g_busyTick); // animating: changed on every frame (collectBusy)
                         if (w->wlSurface())
                             commits(h, w->wlSurface()->resource());
                         if (const auto& head = w->popupHead())
@@ -245,7 +291,7 @@ OMASPACES_NS {
                     if (!d.element || d.element->type() != EK_SURFACE)
                         continue;
                     auto& sd = static_cast<CSurfacePassElement*>(d.element.get())->m_data;
-                    if (sd.pWindow && noShare(sd.pWindow)) {
+                    if ((sd.pWindow && noShare(sd.pWindow)) || (sd.pLS && noShare(sd.pLS))) {
                         d.discard = true;
                         ++S().st.nss;
                         continue;
@@ -263,16 +309,18 @@ OMASPACES_NS {
             SP<Render::ITexture> frostOf(Render::CRenderContext& ctx, const SP<Render::ITexture>& wall) {
                 if (!wall)
                     return nullptr;
-                auto& fr   = S().frosts[wall.get()];
-                fr.lastUse = Time::steadyNow();
-                if (fr.fb && fr.fb->isAllocated() && fr.src.lock() == wall)
-                    return fr.fb->getTexture();
                 const auto MON = ctx.m_data.pMonitor;
-                const auto src = g_pHyprRenderer->getWorkBuffer(ctx);
-                if (!MON || !src)
+                if (!MON)
                     return nullptr;
                 const Vector2D full = MON->m_transformedSize;
                 const Vector2D sz{std::round(full.x / kFrostDiv), std::round(full.y / kFrostDiv)};
+                auto&          fr = S().frosts[wall.get()];
+                fr.lastUse        = Time::steadyNow();
+                if (fr.fb && fr.fb->isAllocated() && fr.src.lock() == wall && fr.fb->m_size == sz)
+                    return fr.fb->getTexture();
+                const auto src = g_pHyprRenderer->getWorkBuffer(ctx);
+                if (!src)
+                    return nullptr;
                 if (!fr.fb)
                     fr.fb = g_pHyprRenderer->createFB("omaspaces-frost");
                 if (!fr.fb->isAllocated() || fr.fb->m_size != sz) {
@@ -528,8 +576,12 @@ OMASPACES_NS {
                             shared->frost.reset();
                     }
                     pass.reset();
-                    // mipmaps of our own texture; trilinear from here on
-                    while (glGetError() != GL_NO_ERROR) {}
+                    // mipmaps of our own texture; trilinear from here on. An error left by the
+                    // render before is counted and logged once, not taken for the mipmap's.
+                    for (GLenum err; (err = glGetError()) != GL_NO_ERROR;) {
+                        ++S().st.glErrors;
+                        logOnce("tilefb-glerr", std::format("GL error 0x{:x} pending after a tile picture's render (counted in the dump's gl_errors)", err));
+                    }
                     const auto tex = pic->fb->getTexture();
                     tex->bind();
                     glGenerateMipmap(GL_TEXTURE_2D);
@@ -623,6 +675,103 @@ OMASPACES_NS {
                 }
             };
 
+            // Inside the big canvas (addBigCards): the tile's live layer-1 surfaces, rendered at
+            // pass-render time into a monitor-sized ARGB buffer (their alpha is the frost's mask)
+            // at the tile's place, then drawn into the canvas through Hyprland's stencil path
+            // with the tile's frost (its wallpaper's, frostOf) laid at the tile's box, as
+            // CCardsElement does in a picture. At full screen this equals the desktop's live
+            // blur when only the wallpaper is behind the cards (review rvbpic: 74,25,34 on both).
+            class CBigCardsElement : public IPassElement {
+              public:
+                UP<Render::CRenderPass> pass;
+                SP<Render::ITexture>    frostSrc; // the tile's wallpaper texture; null: no frost
+                CBox                    box;      // monitor pixels
+                MONITORID               mon = MONITOR_INVALID;
+
+                std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+                    guarded("big cards", [&] {
+                        const auto MON = ctx.m_data.pMonitor;
+                        if (!MON || !pass || !g_pHyprRenderer->glBackend())
+                            return;
+                        const Vector2D T = MON->m_transformedSize;
+                        auto&          fb = S().bigCards[mon];
+                        if (!fb)
+                            fb = g_pHyprRenderer->createFB("omaspaces-big-cards");
+                        if (!fb->isAllocated() || fb->m_size != T) {
+                            if (!fb->alloc(static_cast<int>(T.x), static_cast<int>(T.y), DRM_FORMAT_ARGB8888))
+                                return;
+                            if (ctx.m_data.currentFB)
+                                fb->setImageDescription(ctx.m_data.currentFB->imageDescription());
+                        }
+                        const CRegion            inBox{box.copy().expand(2).round()};
+                        SP<Render::IFramebuffer> frostCanvas;
+                        {
+                            Render::GL::CFramebufferBindingGuard bindings{g_pHyprRenderer->glBackend()};
+                            auto                                 state = ctx.saveDrawState();
+                            auto&                                rd    = ctx.m_data;
+                            if (frostSrc)
+                                if (const auto frost = frostOf(ctx, frostSrc)) {
+                                    frostCanvas = g_pHyprRenderer->getWorkBuffer(ctx);
+                                    if (frostCanvas) { // the big canvas's projection (monitor), as the canvas samples it
+                                        target(ctx, frostCanvas, T, inBox);
+                                        g_pHyprRenderer->setProjectionType(ctx, Render::RPT_MONITOR);
+                                        blit(ctx, frost, box, false);
+                                    }
+                                }
+                            target(ctx, fb, T, inBox);
+                            g_pHyprRenderer->setProjectionType(ctx, Render::RPT_MONITOR);
+                            g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{CHyprColor(0, 0, 0, 0)});
+                            const CRegion all{CBox{{}, T}};
+                            rd.damage      = all; // a smaller damage clips hinted surfaces (design item 1)
+                            rd.finalDamage = all;
+                            rd.noSimplify  = true;
+                            {
+                                CNestedScope nested(ctx, MON.lock());
+                                pass->render(ctx, all);
+                            }
+                            rd.renderModif = {};
+                        }
+                        pass.reset();
+                        Render::GL::CHyprOpenGLImpl::STextureRenderData d;
+                        d.damage = &inBox;
+                        d.a      = 1.F;
+                        if (frostCanvas) {
+                            d.blur           = true;
+                            d.blurredBG      = frostCanvas->getTexture();
+                            d.blurA          = 1.F;
+                            d.discardMode    = DISCARD_ALPHA;
+                            d.discardOpacity = kCardAlpha;
+                        }
+                        const auto uvTL = ctx.m_data.primarySurfaceUVTopLeft, uvBR = ctx.m_data.primarySurfaceUVBottomRight;
+                        ctx.m_data.primarySurfaceUVTopLeft     = Vector2D(-1, -1);
+                        ctx.m_data.primarySurfaceUVBottomRight = Vector2D(-1, -1);
+                        g_pHyprRenderer->glBackend()->renderTexture(ctx, fb->getTexture(), CBox{{}, T}, d);
+                        ctx.m_data.primarySurfaceUVTopLeft     = uvTL;
+                        ctx.m_data.primarySurfaceUVBottomRight = uvBR;
+                        ++S().st.bigCards;
+                    });
+                    return {};
+                }
+                bool needsLiveBlur(Render::CRenderContext&) override {
+                    return false;
+                }
+                bool needsPrecomputeBlur(Render::CRenderContext&) override {
+                    return false;
+                }
+                const char* passName() override {
+                    return "COmaspacesBigCards";
+                }
+                ePassElementType type() override {
+                    return EK_CUSTOM;
+                }
+                std::optional<CBox> boundingBox(Render::CRenderContext& ctx) override {
+                    return box.copy().scale(1.0 / ctx.m_data.pMonitor->m_scale);
+                }
+                bool disableSimplification(Render::CRenderContext&) override {
+                    return true;
+                }
+            };
+
             // Set while drawPicture collects a canvas: the element addCards attaches to.
             CTilePicElement* g_collecting = nullptr;
 
@@ -647,10 +796,18 @@ OMASPACES_NS {
                 const auto now = Time::steadyNow();
                 const bool closed = g->state == EState::CLOSED;
                 freeWhere([&](const SPic& p) { return p.ws.expired() || (closed && now - p.lastUse > ttl); });
-                std::erase_if(S().frosts, [&](const auto& kv) { return closed && now - kv.second.lastUse > ttl; });
-                if (closed && S().pics.empty()) {
+                // Frosts stay for the session, one per wallpaper texture (about 0.9 MB each at
+                // 2560 x 1440): rebuilding each one (a monitor-sized blur) in the first frame of
+                // every cold open made that frame 4-15 ms longer (review rvbperf). They go with
+                // their texture (the wallpaper LRU), a config reload and unload.
+                if (std::ranges::any_of(S().frosts, [](const auto& kv) { return kv.second.src.expired(); })) {
+                    eglCurrent();
+                    std::erase_if(S().frosts, [](const auto& kv) { return kv.second.src.expired(); });
+                }
+                if (closed && S().pics.empty() && (!S().snaps.empty() || !S().bigCards.empty() || !S().tracks.empty())) {
                     eglCurrent();
                     S().snaps.clear();
+                    S().bigCards.clear();
                     S().tracks.clear();
                 }
             }
@@ -659,7 +816,7 @@ OMASPACES_NS {
                 if (!g)
                     return;
                 expireNow();
-                if (g->state == EState::CLOSED && (!S().pics.empty() || !S().frosts.empty()) && S().expiry)
+                if (g->state == EState::CLOSED && !S().pics.empty() && S().expiry)
                     S().expiry->updateTimeout(std::chrono::seconds(5));
             }
         }
@@ -698,6 +855,7 @@ OMASPACES_NS {
                 return;
             pruneTracks();
             expireNow();
+            collectBusy();
             out.Sfb               = Sfb;
             const Vector2D stored = storedSize(mon, p);
             out.stored            = stored;
@@ -934,6 +1092,23 @@ OMASPACES_NS {
             return true;
         }
 
+        bool addBigCards(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, const std::function<void(Render::CRenderContext&)>& collect) {
+            if (!bigFullBlur() || !enabled(ctx, mon))
+                return false;
+            auto el      = makeUnique<CBigCardsElement>();
+            el->box      = CBox{tp.box}.scale(mon->m_scale);
+            el->mon      = mon->m_id;
+            el->frostSrc = g->assets.wallpaper(tp.id, mon, false);
+            el->pass     = makeUnique<Render::CRenderPass>();
+            {
+                auto guard = R::redirectPass(ctx, el->pass.get());
+                collect(ctx);
+            }
+            stripPass(*el->pass);
+            R::addPassElement(ctx, std::move(el));
+            return true;
+        }
+
         bool drawOverlay(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, float a) {
             if (a <= 0.002F || !enabled(ctx, mon))
                 return false;
@@ -955,18 +1130,19 @@ OMASPACES_NS {
         void onConfigReloaded() {
             ++S().configGen;
             S().failRun.clear();
+            eglCurrent();
+            S().frosts.clear(); // the blur settings may have changed (made again on first use)
             if (g->opt.tilePictures.get() == 0) {
-                eglCurrent();
                 S().st.freed += S().pics.size();
                 S().pics.clear();
-                S().frosts.clear();
                 S().snaps.clear();
+                S().bigCards.clear();
                 S().tracks.clear();
             }
         }
 
         void armExpiry() {
-            if (S().pics.empty() && S().frosts.empty())
+            if (S().pics.empty())
                 return;
             if (!S().expiry) {
                 S().expiry = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) { guarded("tilefb expiry", [] { onExpiryTimer(); }); }, nullptr);
@@ -979,6 +1155,7 @@ OMASPACES_NS {
             freeWhere([&](const SPic& p) { return p.mon == id; });
             eglCurrent();
             S().snaps.erase(id);
+            S().bigCards.erase(id);
             S().failRun.erase(id);
             S().gpuT0.erase(id);
         }
@@ -992,6 +1169,7 @@ OMASPACES_NS {
                 S().pics.clear();
                 S().frosts.clear();
                 S().snaps.clear();
+                S().bigCards.clear();
                 S().tracks.clear(); // their listeners unregister here
             } catch (...) {}
         }
@@ -1027,14 +1205,17 @@ OMASPACES_NS {
                     ++frosts;
                     bytes += static_cast<size_t>(fr.fb->m_size.x * fr.fb->m_size.y * 4);
                 }
+            for (const auto& [k, fb] : S().bigCards)
+                if (fb && fb->isAllocated())
+                    bytes += static_cast<size_t>(fb->m_size.x * fb->m_size.y * 4);
             const auto& st  = S().st;
             std::string out = std::format("tilefb on={} frost={} budget={} hz={} cap={} keep_ms={} fbs={} valid={} snaps={} frosts={} bytes={} renders={} draws={} fails={} "
                                           "mip_fails={} stale={} direct={} freed={} evicted={} stripped={} nss={} snapshots={} frosts_made={} overlays={} big_canvas={} "
-                                          "tracks={} opening={} render_us_avg={:.1f} render_us_max={:.1f} timer={}\n",
+                                          "big_cards={} gl_errors={} tracks={} opening={} render_us_avg={:.1f} render_us_max={:.1f} timer={}\n",
                                           g->opt.tilePictures.get(), g->opt.tilePicturesFrost.get(), g->opt.tilePicturesBudget.get(), g->opt.tilePicturesHz.get(),
                                           g->opt.tilePicturesCap.get(), g->opt.tilePicturesKeepMs.get(), fbs, valid, S().snaps.size(), frosts, bytes, st.renders, st.draws,
                                           st.fails, st.mipFails, st.stale, st.direct, st.freed, st.evicted, st.stripped, st.nss, st.snaps, st.frosts, st.overlays, st.bigCanvas,
-                                          S().tracks.size(), S().opening, st.renders ? st.renderUsSum / st.renders : 0.0, st.renderUsMax, S().expiry ? 1 : 0);
+                                          st.bigCards, st.glErrors, S().tracks.size(), S().opening, st.renders ? st.renderUsSum / st.renders : 0.0, st.renderUsMax, S().expiry ? 1 : 0);
             for (const auto& [k, p] : S().pics)
                 std::format_to(std::back_inserter(out), "  picture mon={} ws={} valid={} size={}x{} opening={} age_ms={:.0f}\n", p->mon, p->id, p->valid ? 1 : 0, p->size.x,
                                p->size.y, p->serial, msBetween(p->lastRender, Time::steadyNow()));

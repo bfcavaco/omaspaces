@@ -584,16 +584,19 @@ OMASPACES_NS {
             }
         }
 
-        // Uploads that are due: the request has stood for kFullSettleMs while open, or a commit
-        // needs it. A deferred one never goes up while CLOSING or CLOSED: after a close without a
-        // commit nothing shows it, and the upload would land on the close's animation.
+        // Uploads that are due: the request has stood for kFullSettleMs while open (not a held
+        // one), or a commit or a close needs it. A deferred one never goes up while CLOSING or
+        // CLOSED: after a close without a commit nothing shows it, and the upload would land on
+        // the close's animation.
         const auto now      = Time::steadyNow();
         const bool openNow  = g && (g->state == EState::OPENING || g->state == EState::OPEN);
         int        later    = -1;
         bool       uploaded = false;
         for (auto it = m_fullWanted.begin(); it != m_fullWanted.end();) {
             SFullWant& w = it->second;
-            if (!w.now && !openNow) {
+            // a held one (a renumbered active) goes up only when a close asks for it with now: an
+            // upload during the reorder's glide cost a long frame (T11 drag-frames)
+            if (!w.now && (!openNow || w.hold)) {
                 ++it;
                 continue;
             }
@@ -636,22 +639,40 @@ OMASPACES_NS {
         return later;
     }
 
-    void CAssets::wantFull(const PHLMONITOR& mon, WsNum id, bool now) {
+    void CAssets::wantFull(const PHLMONITOR& mon, WsNum id, bool now, bool hold) {
         if (!mon)
             return;
         int pi = m_defaultPath;
         if (const auto it = m_wsPath.find(id); it != m_wsPath.end())
             pi = it->second;
-        if (pi < 0 || pi >= static_cast<int>(m_paths.size()))
+        if (pi < 0 || pi >= static_cast<int>(m_paths.size())) {
+            if (m_paths.empty()) { // the first read has not applied yet: asked again by apply()
+                auto& p = m_fullPending[mon->m_id];
+                p       = {id, now || (p.first == id && p.second)};
+                tlog("assets", "full mon={} ws={} pending now={}", mon->m_id, id, now ? 1 : 0);
+            }
             return;
+        }
+        m_fullPending.erase(mon->m_id); // a later request of this monitor replaces a pending one
         const auto [w, h] = pixelSizeOf(mon, 1);
         SFullKey   key{m_paths[pi], m_mtimes[pi], w, h};
         const auto t = Time::steadyNow();
         auto&      lru = m_full[mon->m_id];
+        // A plain request never displaces a held or a commit's one for another file of this
+        // monitor (review rvbmerge: a reorder's request for the renumbered active tile was
+        // replaced by the commit's own select() and the close drew the quarter-size texture).
+        const auto held = [&] {
+            const auto w = m_fullWanted.find(mon->m_id);
+            return !now && !hold && w != m_fullWanted.end() && (w->second.now || w->second.hold) && !(w->second.key == key);
+        }();
         if (const auto it = std::ranges::find_if(lru, [&](const SFullTex& x) { return x.key == key; }); it != lru.end()) {
             it->id = id;
             std::rotate(lru.begin(), it, it + 1); // most recently wanted first
-            m_fullWanted.erase(mon->m_id);        // an older request of this monitor is moot
+            if (held) {
+                tlog("assets", "full mon={} ws={} want={}x{} from=texture now=0 held=1", mon->m_id, id, w, h);
+                return;
+            }
+            m_fullWanted.erase(mon->m_id); // an older request of this monitor is moot
             {
                 std::lock_guard lk(m_mutex);
                 m_fullJobs.erase(mon->m_id);
@@ -664,11 +685,16 @@ OMASPACES_NS {
         if (const auto it = m_fullWanted.find(mon->m_id); it != m_fullWanted.end() && it->second.key == key) {
             if (it->second.failed)
                 return; // asked again when the file or the size changes
-            it->second.id       = id;
-            it->second.uploadAt = uploadAt; // the request stands again from now
-            it->second.now      = now;
+            it->second.id = id;
+            if (!it->second.now || now)
+                it->second.uploadAt = uploadAt; // the request stands again from now (a commit's stays due)
+            it->second.now  = it->second.now || now;
+            it->second.hold = it->second.hold || hold;
+        } else if (held) {
+            tlog("assets", "full mon={} ws={} want={}x{} skipped held=1", mon->m_id, id, w, h);
+            return;
         } else {
-            m_fullWanted[mon->m_id] = SFullWant{.key = key, .id = id, .since = t, .uploadAt = uploadAt, .now = now};
+            m_fullWanted[mon->m_id] = SFullWant{.key = key, .id = id, .since = t, .uploadAt = uploadAt, .now = now, .hold = hold};
             const auto& px          = m_fullPix[mon->m_id];
             const bool  decoded     = std::ranges::any_of(px, [&](const SFullPixel& p) { return p.key == key; });
             {
@@ -814,6 +840,12 @@ OMASPACES_NS {
         m_wsPath      = std::move(r.wsPath);
         m_defaultPath = r.defaultPath;
         tlog("assets", "applied={} textures={} uploads={} paths={} k={:.4f}", r.seq, m_textures.size(), m_uploads, m_paths.size(), m_theme.k);
+        if (!m_fullPending.empty() && !m_paths.empty()) {
+            const auto pending = std::exchange(m_fullPending, {});
+            for (const auto& [m, want] : pending)
+                if (const auto mon = monitorById(m))
+                    wantFull(mon, want.first, want.second);
+        }
         if (g && g->state != EState::CLOSED)
             damageAll();
     }

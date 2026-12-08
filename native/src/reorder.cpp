@@ -680,7 +680,7 @@ OMASPACES_NS {
                 g->switched.insert(r.mon);
                 coverMs      = actions::wsAnimMs() + kCoverExtraMs;
                 r.coverUntil = t0 + std::chrono::milliseconds(coverMs);
-                g->assets.wantFull(mon, *activeAfter);
+                g->assets.wantFull(mon, *activeAfter, /*now=*/false, /*hold=*/true); // a close shows it (beginClose asks again with now)
             }
 
             // 4. The glides re-keyed from old index k to new index slotFor(k), shifted by the

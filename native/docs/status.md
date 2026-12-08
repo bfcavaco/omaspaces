@@ -641,6 +641,92 @@ boards open, 0 pictures 10 s after a close with keep_ms 4000.
 Open: the live run on 3 outputs (frost look by eye, cost of the open's first
 frame and the close on real flips); real Omasense; D11 and D16 await the user.
 
+## M2 review fixes (build `9c4f47d2f45a`, salted test build `fxb-5`)
+
+Three reviews of `f051985` (tile pictures, the merge of M3a with Round A) asked
+for these changes; all are on main:
+
+- **The big tile's cards while it zooms.** f051985 kept their full live blur
+  (`blurW = 1`): Hyprland's kernel is the desktop's in pixels, so at the tile's
+  scale it reached past the tile into the scrim and the neighbours, and the
+  cards were about 19 levels darker, with seams, for the whole zoom. Now the big
+  canvas renders its live layer 1 without blur into a monitor-sized ARGB buffer
+  and draws it back through the stencil path with the frost of the tile's own
+  wallpaper at the tile's box, as a picture does (`tilefb::addBigCards`, dump
+  `big_cards`). T12.big-cards: the first card of tile 23 held at e 0.5 / 0.25 /
+  0.1 is within 0.2 levels of the desktop's (74,25,34); `269a9d3ad127` 16-21.
+- **Stale pictures after animated changes.** The stamp now changes on every
+  frame while any animated variable of a window of the workspace runs (read
+  from Hyprland's animation manager once per `decide`), so a border fade, a move
+  or a close is followed (hz-capped) and the settled state renders once more.
+  The layer-1 set hashes each card's blur and no_screen_share rules.
+  T12.stale-anim (focus while OPEN, focus just before an open, a move while
+  OPEN, each 1.5 s later against a forced render): 99 dB; `269a9d3ad127`
+  30.6-34.4 dB on the focus cases.
+- **no_screen_share in the zoom and on layers.** The big tile keeps the black
+  box opaque, its surfaces dropped, until e ≥ 0.999 (f051985 faded it with
+  1 - e, so a capture showed the window at intensity e), and layer surfaces with
+  the rule are hidden like windows on every path (pictures, the card snapshot,
+  the direct path, the big tile). T12.nss-zoom: 0 red pixels at e 0.9 / 0.5 / 0.2
+  where the big tile draws a floating no_screen_share mpv (`269a9d3ad127`:
+  35900 / 69975 / 0); T12.nss-layer: a no_screen_share bottom layer adds 0 red
+  pixels to NESTED-1's tiles on both paths (`269a9d3ad127`: +6700). D16 records
+  the on-screen step at the last frame of a close.
+- **Cold and idle opens.** Frosts live for the session (one per wallpaper
+  texture, 0.9 MB each), dropped with their texture, at a config reload and at
+  unload; f051985 rebuilt every one (a monitor-sized 12 x 4 blur) in the first
+  frame of every open after `keep_ms`.
+- **The renumbered active's full-size wallpaper (merge).** A reorder's request
+  for it is held (`wantFull(..., hold)`): a later plain request of the monitor
+  (the commit's own select) no longer displaces it, and it is uploaded when a
+  close asks for it: `beginClose` asks with `now` for every monitor in
+  `g->switched`. A request made before the first asset read applied is kept and
+  asked again by `apply()`. T11.close-full: Shift+Left with the selection hidden,
+  then Escape: 11 of 11 close frames from e 0.5 draw the full-size wallpaper
+  (`269a9d3ad127`: 0 of 10). T11.shift-zoom checks the merge's zoom remap.
+- **Minors.** Every config reload drops the frosts; frosts are freed with the EGL
+  context current; a GL error pending before `glGenerateMipmap` is counted
+  (`gl_errors`) and logged once; design.md's stale D11 sentence; D17 records that
+  Shift+arrows and drags are not taken during OPENING (QML takes them); the
+  memory cost is documented (design §7.8, risk 11).
+- **Not changed.** The first open after a load or a config reload still builds
+  the frosts in its first frame (below). Windows with a blur rule keep their
+  live blur in the big canvas. The close's first frames: equal to Round A in
+  the bench below, so nothing was changed there.
+
+Bench (`fxb-ab1`, 3 x 2560x1440, blur 12 x 4, moving blurred Omasense stand-ins,
+3 interleaved rounds, keep_ms 3000 and 10 s idle so pictures expire before each
+idle open; worst of the first 3 presented intervals per monitor, mean / max, ms;
+long intervals over 25 ms):
+
+| phase | this build | same, pictures off | `269a9d3ad127` | Round A `ce8873bc3c48` |
+|---|---|---|---|---|
+| idle open | 19.4 / 25.4, 1 long | 18.4 / 20.5, 0 | 22.5 / 36.3, 5 | 18.5 / 20.5, 0 |
+| cold open (first after load) | 28.4 / 44.4, 5 | 20.2 / 23.4, 0 | 25.9 / 40.3, 5 | 22.5 / 26.7, 2 |
+| warm open | 19.5 / 21.7, 0 | 19.3 / 22.3, 0 | 21.3 / 25.6, 1 | 18.5 / 21.0, 0 |
+| close (Escape) | 18.7 / 20.4, 0 | 19.2 / 20.7, 0 | 18.4 / 20.5, 0 | 18.7 / 20.9, 0 |
+| enter (Return) | 19.1 / 22.0, 0 | 19.2 / 22.7, 0 | 18.9 / 20.4, 0 | 19.6 / 22.3, 0 |
+
+GPU time (drm fdinfo, ms per s) is lower than Round A in every phase (for example
+idle open 528 vs 601, close 560 vs 614). The nested Hyprland's GPU memory while
+open is about 1.19 GB against 1.06 GB for Round A (1.6 GB right after a cold
+open, against 1.39). Evidence: `~/.cache/omaspaces-harness/fxb-ab1/out/ab`
+(`stats.txt`), the bench ran `9ac066658bc9`, the same render code as this build (which
+adds only the held wallpaper request).
+
+Tests on `9c4f47d2f45a` (quick, `~/.cache/omaspaces-native/accept/20261208-203555-quick.log`):
+smoke PASS; T1 13/0, T2 4/0, T3 13/0, T4 42/0, T5 18/0, T6 23/0, T8 3/0, T9 61/0,
+T10 26/0, T11 35/0 (1 relative: drag-frames, no upload near the drop), T12 17/0;
+T7 35/1 in the suite (`CLOSED-winclose`: Hyprland's own "doesn't have FS
+handler" log error, seen before in 7 of 20 earlier accept logs; the overview was
+CLOSED, so nothing of ours drew) and 36/0 on its rerun; review_regress 11/0.
+The new checks fail on `269a9d3ad127` (T12 big-cards, nss-zoom, nss-layer,
+stale-anim; T11 close-full) and pass here.
+
+Open: the cold open after a load or a config reload (frosts and fresh buffers
+in its first frame; 5 intervals over 25 ms in 3 rounds here); the live run on 3
+outputs; real Omasense; D11, D12, D16 and D17 await the user.
+
 ## Open questions O1-O26 (design §14)
 
 Must-pass questions are marked (must). "Measured on `fcead38d6c1d`" marks
@@ -651,7 +737,7 @@ evidence that was not taken again on this build.
 | O1 (must) | **pass** | On `57f6883e9865`, M1 scene, OPEN (e = 0, tile scale 0.166). The popup-and-subsurface client's toplevel, its subsurface and its xdg popup in the active tile, and the bottom-layer card in three tiles, were measured by colour class against the desktop geometry scaled into the tile box. Every box's centre lies within 0.4 px of its place. Every edge lies within 1.5 px, and every box is inset on all four sides by its anti-aliased edge, so nothing is shifted. At e = 1, T5's grown tile equals the plain desktop pixel for pixel (max 0 without a switch, 1 with one). RV.RR-02 checks scale 2. The titlebars and a fullscreen foot (exactly covering its tile) were measured on `fcead38d6c1d` |
 | O2 | **pass with M2** | M1 accepted D4 (nothing clipped window content to the tile). Since M2 (`tile_pictures = 1`, the default) small tiles are pictures drawn with the tile's rounding and the zooming big tile is a canvas drawn back rounded, so windows and the live layer 0 are clipped to the rounded tile (design §7.8, D4 gone). `tile_pictures = 0` brings M1's look back |
 | O3 (must) | **pass** | On `57f6883e9865`: the bottom layer is drawn in every tile of its monitor where no window covers it (3 tiles here), within 0.5 px. It is live: in two shots 1 s apart while open, its moving bar changed in all three tiles (161 px each). The only other changes were a hidden window's counter in its tile and the blurred desktop behind the scrim. The background layer live in the active tile: measured on `fcead38d6c1d` |
-| O3b | **pass with M2** | Omasense stand-ins (three translucent, blurred cards per output, `scene-live.sh`). Since M2 the cards of small tiles are a per-opening snapshot frosted with the tile's own wallpaper through Hyprland's blur (D11, design §7.8): T12 measures the card boxes closer to the ideal than Round A's unfrosted cards (13: 34.0 -> 34.9 dB, 33 and 36: 39.3 -> 40.2 dB) and nothing frosted outside them. The big tile keeps its live blur in full while it zooms, so the hand-over is frosted to frosted. Real Omasense was not run |
+| O3b | **pass with M2** | Omasense stand-ins (three translucent, blurred cards per output, `scene-live.sh`). Since M2 the cards of small tiles are a per-opening snapshot frosted with the tile's own wallpaper through Hyprland's blur (D11, design §7.8): T12 measures the card boxes closer to the ideal than Round A's unfrosted cards (13: 34.0 -> 34.9 dB, 33 and 36: 39.3 -> 40.2 dB) and nothing frosted outside them. The zooming big tile frosts its live cards the same way, from its own wallpaper at its scale (T12.big-cards: within 0.2 levels of the desktop at e 0.5 to 0.1), so the look is the desktop's through the zoom. Real Omasense was not run |
 | O4 | not measured | `backdrop_blur` stays 1 (live). In T8, blur 1 and 2 pace the same in the harness (570 and 553 intervals over 1.5 refreshes, all Hyprland's renders). GPU time needs timer queries (M2); the live trial can compare the two by pacing (`docs/live-trial.md` §5) |
 | O5 (must for mpv, foot) | **pass** | T3 on `57f6883e9865`. In hidden tiles the first commit with a buffer comes 4.4-30.7 ms (mpv) and 0.3-4.4 ms (foot) after the key. At full output rate, mpv makes 60.0-60.4 commits/s with 0 drops, and foot and the conflogs draw 1.00 frames per presented frame. No protocol error in any client log of T1-T8. Suspension is restored 1.9-5.2 ms after CLOSED. Browser resume (not must): Chrome's first frame 29-61 ms after the key; its rate is relative here |
 | O6 | partial | Keysyms come from the given keyboard's own xkb state: wtype sends evdev code 1, and the plugin still saw Right, Left, End and Escape. Other layouts and `caps:escape` were not tested, because the virtual keyboards bring their own keymaps |

@@ -53,7 +53,7 @@ OMASPACES_NS {
 
         struct SStats {
             uint64_t renders = 0, draws = 0, fails = 0, mipFails = 0, stale = 0, direct = 0, freed = 0, stripped = 0, nss = 0, snaps = 0, frosts = 0, overlays = 0,
-                     bigCanvas = 0, evicted = 0;
+                     bigCanvas = 0, evicted = 0, bigCards = 0, glErrors = 0;
             double   renderUsSum = 0, renderUsMax = 0;
         };
 
@@ -62,6 +62,7 @@ OMASPACES_NS {
             std::unordered_map<CWLSurfaceResource*, STrack>       tracks;
             std::unordered_map<const void*, SFrost>               frosts; // by wallpaper texture
             std::unordered_map<MONITORID, SP<SSnap>>              snaps;
+            std::unordered_map<MONITORID, SP<Render::IFramebuffer>> bigCards; // the big tile's live cards (ARGB, monitor-sized)
             std::unordered_map<MONITORID, double>                 gpuT0;
             std::unordered_map<MONITORID, int>                    failRun; // consecutive failures; 3 turn the monitor off until a reload
             SP<CEventLoopTimer>                                   expiry;
@@ -105,6 +106,11 @@ OMASPACES_NS {
         // The big tile while it zooms: direct-path elements through a positioned canvas, drawn
         // back rounded. False: draw direct.
         bool drawBig(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, const std::function<void(Render::CRenderContext&)>& collect);
+        // Inside the big tile's canvas: its live layer 1 (collect adds it, blur off) rendered
+        // into an ARGB buffer and drawn back with the cards frosted from the tile's own
+        // wallpaper, as in its picture (design §7.8): Hyprland's live blur at the tile's scale
+        // reached past the tile into the scrim and the neighbours. False: the caller adds them.
+        bool addBigCards(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, const std::function<void(Render::CRenderContext&)>& collect);
         // The big tile near its slot: its picture over the canvas at alpha a (the OPEN hand-over).
         bool drawOverlay(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, float a);
         // The overlay's alpha for the big tile at zoom e (1 at the slot, 0 from kOverlayE on).

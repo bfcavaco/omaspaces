@@ -198,34 +198,51 @@ OMASPACES_NS {
             }
         }
 
-        // The windows of a noScreenShare rule never show in a tile, on any path (design M2 §7):
-        // a monitor screencopy copies the presented frame, tiles included. Their surfaces are
-        // dropped from the pass (DISCARD) and a black box stands in at alpha a, as Hyprland's
-        // own monitor share does for a visible one (ScreenshareFrame.cpp:286-320). The big tile
-        // keeps the surfaces and fades the box out with e (a = 1 - e): black in its slot, the
-        // desktop's own look at full screen, no step at either end.
+        // The windows and layer surfaces of a noScreenShare rule never show in a tile, on any
+        // path (design M2 §7, D16): a monitor screencopy copies the presented frame, tiles
+        // included. Their surfaces are dropped from the pass (DISCARD) and a black box stands in
+        // at alpha a, as Hyprland's own monitor share does for a visible one
+        // (ScreenshareFrame.cpp:286-320). The big tile does the same until it is full screen
+        // (kNssShowE), where Hyprland's own box covers the window in a capture: a fade with e
+        // showed the window at intensity e in a capture taken during the zoom (review rvbpic).
+        // Called after each part of the tile (layers 0 and 1, windows), so a box keeps its
+        // place in the stack.
+        constexpr float kNssShowE = 0.999F;
+
         int hideNoShare(Render::CRenderContext& ctx, const PHLMONITOR& mon, size_t from, const PHLMONITOR& WM, const Vector2D& origin, float s, float a, bool discard) {
             auto&                  els = currentPassOf(ctx).*passElementsMember(SPassElementsTag{});
             std::vector<PHLWINDOW> hidden;
+            std::vector<PHLLS>     hiddenLs;
             for (size_t i = from; i < els.size(); ++i) {
                 auto& d = els[i];
                 if (!d.element || d.element->type() != EK_SURFACE)
                     continue;
-                const auto& w = static_cast<CSurfacePassElement*>(d.element.get())->m_data.pWindow;
-                if (!w || !w->m_ruleApplicator || !w->m_ruleApplicator->noScreenShare().valueOrDefault())
+                const auto& sd = static_cast<CSurfacePassElement*>(d.element.get())->m_data;
+                const auto& w  = sd.pWindow;
+                const auto& ls = sd.pLS;
+                const bool  wNss = w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault();
+                const bool  lNss = !w && ls && ls->m_ruleApplicator && ls->m_ruleApplicator->noScreenShare().valueOrDefault();
+                if (!wNss && !lNss)
                     continue;
                 if (discard)
                     d.discard = true;
-                if (std::ranges::find(hidden, w) == hidden.end())
+                if (wNss && std::ranges::find(hidden, w) == hidden.end())
                     hidden.push_back(w);
+                if (lNss && std::ranges::find(hiddenLs, ls) == hiddenLs.end())
+                    hiddenLs.push_back(ls);
             }
-            if (a > 0.002F)
+            if (a > 0.002F) {
                 for (const auto& w : hidden) {
                     const CBox     b = w->getWindowMainSurfaceBox();
                     const Vector2D p = WM ? b.pos() - WM->m_position : b.pos();
                     addRect(ctx, mon, CBox{origin + p * s, b.size() * s}, CHyprColor(0, 0, 0, a), 0);
                 }
-            return static_cast<int>(hidden.size());
+                for (const auto& ls : hiddenLs) {
+                    const CBox b = ls->m_geometry;
+                    addRect(ctx, mon, CBox{origin + (b.pos() - mon->m_position) * s, b.size() * s}, CHyprColor(0, 0, 0, a), 0);
+                }
+            }
+            return static_cast<int>(hidden.size() + hiddenLs.size());
         }
 
         // Steps 5-8 of a tile (§7.2) at scale s, its top-left at `origin` (logical): the tile
@@ -236,6 +253,7 @@ OMASPACES_NS {
             Vector2D origin;
             float    radius = 0;
             bool     canvas = false;
+            bool     bigCanvas = false; // the big tile through its positioned canvas (tilefb::drawBig)
         };
 
         void content(Render::CRenderContext& ctx, const PHLMONITOR& mon, const STilePlan& tp, const SMonFrame& f, const SContent& c) {
@@ -260,7 +278,15 @@ OMASPACES_NS {
             // The big tile keeps it, weighed by tp.blurW: in full with frosted pictures (the
             // look is frosted at both ends of the zoom), else by e (Round A: its cards frost in
             // as it grows and out as it shrinks). Below 1 % the blur is not drawn at all.
-            const bool unblur = c.canvas || !tp.big || tp.blurW < 0.01F;
+            // In the big tile's canvas with frosted pictures its cards are frosted from its own
+            // wallpaper too (tilefb::addBigCards): Hyprland's live blur at the tile's scale
+            // reached past the tile into the scrim and the neighbours, so the cards went about a
+            // quarter darker, with seams, for the whole zoom (review rvbpic).
+            const bool bigFrost = c.bigCanvas && tilefb::bigFullBlur();
+            const bool unblur   = c.canvas || bigFrost || !tp.big || tp.blurW < 0.01F;
+            // noScreenShare boxes (hideNoShare): opaque, surfaces dropped, until the big tile is full screen
+            const bool  nssShown = tp.big && !c.canvas && tp.e >= kNssShowE;
+            const float nssA     = nssShown ? 0.F : 1.F;
 
             if (c.canvas)
                 addRect(ctx, mon, box, th.bg, 0); // the backdrop under the 0.9 wallpaper, as on the direct path
@@ -278,6 +304,7 @@ OMASPACES_NS {
                     addLayers(ctx, mon, 0, f.now);
                     if (!unblur && tp.blurW < 1)
                         weighBlur(ctx, before, tp.blurW);
+                    hideNoShare(ctx, mon, before, nullptr, c.origin, s, nssA, !nssShown);
                 }
                 if (dim > 0.002F)
                     addRect(ctx, mon, box, th.bg.modifyA(dim), c.radius);
@@ -286,13 +313,19 @@ OMASPACES_NS {
             // 6. this monitor's bottom layer (Omasense cards): live, or in a picture the
             // opening's snapshot with its frost
             if (!c.canvas || !tilefb::addCards(ctx, mon, tp, s)) {
-                CTileHint     hint(ctx, B, s);
-                CNestedScope  nested(ctx, mon);
                 CBlurOffScope off(mon, 1, unblur);
-                const size_t  before = passSize(ctx);
-                addLayers(ctx, mon, 1, f.now);
-                if (!unblur && tp.blurW < 1)
-                    weighBlur(ctx, before, tp.blurW);
+                auto          live = [&](Render::CRenderContext& cx) {
+                    CTileHint    hint(cx, B, s);
+                    CNestedScope nested(cx, mon);
+                    const size_t before = passSize(cx);
+                    addLayers(cx, mon, 1, f.now);
+                    if (!unblur && tp.blurW < 1)
+                        weighBlur(cx, before, tp.blurW);
+                    hideNoShare(cx, mon, before, nullptr, c.origin, s, nssA, !nssShown);
+                };
+                // frosted only when some card has a blur rule (the cards' alpha is the frost's mask)
+                if (!(bigFrost && off.count() > 0 && tilefb::addBigCards(ctx, mon, tp, live)))
+                    live(ctx);
             }
 
             // 7. the windows; renderAllClientsForWorkspace pushes its own TRANSLATE/SCALE hint (F6),
@@ -304,8 +337,7 @@ OMASPACES_NS {
                     CNestedScope   nested(ctx, mon);
                     (g_pHyprRenderer.get()->*SRendererAccess::allClients())(ctx, mon, WS, f.now, Render::eSceneMode::WORKSPACE_WINDOWS, B - D * SC, s);
                 }
-                const bool fade = tp.big && !c.canvas;
-                hideNoShare(ctx, mon, before, WM, c.origin, s, fade ? 1.F - tp.e : 1.F, !fade);
+                hideNoShare(ctx, mon, before, WM, c.origin, s, nssA, !nssShown);
             }
         }
 
@@ -334,7 +366,7 @@ OMASPACES_NS {
                 content(c, mon, t, f, SContent{.s = s, .canvas = true});
             });
             if (!done && tp.big && S < 0.9999F &&
-                tilefb::drawBig(ctx, mon, tp, [&](Render::CRenderContext& c) { content(c, mon, tp, f, SContent{.s = S, .origin = pos}); })) {
+                tilefb::drawBig(ctx, mon, tp, [&](Render::CRenderContext& c) { content(c, mon, tp, f, SContent{.s = S, .origin = pos, .bigCanvas = true}); })) {
                 tilefb::drawOverlay(ctx, mon, tp, tilefb::overlayAlpha(tp.e));
                 done = true;
             }
@@ -387,7 +419,9 @@ OMASPACES_NS {
                 CTileHint     hint(c, Vector2D{}, s);
                 CNestedScope  nested(c, mon);
                 CBlurOffScope off(mon, 1, true);
+                const size_t  before = passSize(c);
                 addLayers(c, mon, 1, f.now);
+                hideNoShare(c, mon, before, nullptr, Vector2D{}, s, 1.F, true);
             });
             for (const STilePlan& tp : p.order)
                 drawTile(ctx, mon, tp, f, dec);

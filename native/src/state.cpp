@@ -368,6 +368,14 @@ OMASPACES_NS {
         input::releaseLater(); // never inside the handler stack's dispatch (A.6)
         enter(EState::CLOSING); // the pump stops (§7.5)
         reconcileZoom(t0);      // a commit's target leaves its zoom as it grows
+        // A monitor a reorder switched (its active tile renumbered, §9.6) draws its active tile
+        // from a texture over the close and the cover: its full-size wallpaper goes up now. The
+        // reorder's own request was deferred and per monitor, so a later selection replaced it,
+        // and a deferred request never goes up while CLOSING (review rvbmerge). commit() asks
+        // again for the monitors its switch adds.
+        for (const MONITORID m : g->switched)
+            if (const auto it = g->big.find(m); it != g->big.end())
+                g->assets.wantFull(monitorById(m), it->second, /*now=*/true);
     }
 
     void closeOverview(const char* why) {

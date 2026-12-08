@@ -19,7 +19,7 @@
 #   drag-commit          after the release: 13's windows on 11, 11's on 12, 12's on 13, every
 #                        window's position and size unchanged (the custom split too), NESTED-1
 #                        shows the same windows (its active id 11 -> 12), keyboard focus unchanged,
-#                        the selection on 11 index 0, commits=1, state OPEN, no button left taken
+#                        the selection on 11 index 0, one more commit, state OPEN, no button left taken
 #   drag-socket2         exactly 4 changeworkspaceid events (a 3-cycle through one temporary id)
 #                        and no movewindow, activewindow, workspace, focusedmon, createworkspace
 #                        or destroyworkspace event; no window.move_to_workspace, workspace.created
@@ -65,6 +65,13 @@
 #                        (settled or closed), no abort, no changeworkspaceid
 #   shift-repeat         Shift+Right held 1.5 s: at least 3 shifts (one per settle), each committed,
 #                        the selection follows
+#   shift-zoom           Shift+Left on a selected tile: its zoom (zs of the selection in the draw
+#                        lines) is the same in the last frame before the commit and the first after
+#                        it, under its new id (the merge's tileZoom remap, reorder.cpp runCommit)
+#   close-full           with the selection hidden (pointer away), Shift+Left renumbers the active
+#                        tile; a later Escape: every NESTED-1 frame of the close from e 0.5 on draws
+#                        its full-size wallpaper (big_full=1; review rvbmerge: the quarter-size one,
+#                        its request lost, for the whole close and the cover)
 #   clean, health        the dump is clean after each close; no crash, no fault
 # Evidence in $EV: s2.log, lua-events.log, geometry and workspace lists per case, dumps,
 # framecap frames (fc/), json-*.txt.
@@ -150,6 +157,29 @@ cleancheck() {  # NAME: closed and clean
   c=$(acc_clean)
   acc_check "$1" "$([[ $c == clean ]]; echo $?)" "$c"
 }
+
+# ---- close-full (first, on fresh assets: the full-size wallpapers of 11 and 12 not resident) --------
+# QML's order on NESTED-1 [11 12 ...], 11 active: an open and close, then 12 selected by the
+# pointer, the pointer away (the selection hidden), Shift+Left (the active 11 becomes 12), Escape;
+# then Shift+Right on a fresh open puts everything back for the cases below
+open_ov; close_ov
+open_ov
+read -r x y <<< "$(center 12)"
+move "$x" "$y" > /dev/null 2>&1; sleep 0.4
+move 4 4 > /dev/null 2>&1; sleep 0.4
+kb shift+left > /dev/null 2>&1; sleep 1.0
+t1=$(acc_now)
+close_ov
+bf=$(acc_tl_since "$t1" | awk -v m="$MON1" '$2 == "draw" && $0 ~ (" mon=" m " ") && match($0, / e=[0-9.]+/) { e = substr($0, RSTART + 3, RLENGTH - 3) + 0
+  if (e >= 0.5 && match($0, /big_full=[-0-9]+/)) { n++; if (substr($0, RSTART + 9, RLENGTH - 9) != "1") bad++ } } END { printf "%d %d", n, bad }')
+read -r bfn bfbad <<< "$bf"
+act=$(acc_active_ws NESTED-1)
+acc_check close-full "$([[ $act == 12 && $bfn -ge 5 && $bfbad == 0 ]]; echo $?)" \
+  "Shift+Left on 12 (selection hidden) renumbered the active 11 -> $act (want 12); the close's NESTED-1 frames from e 0.5: $bfn, $bfbad without the full-size wallpaper (want >= 5 frames, 0 without)"
+open_ov; kb Home shift+right > /dev/null 2>&1; sleep 1.0; close_ov
+[[ $(acc_active_ws NESTED-1) == 11 ]] || acc_error "close-full: NESTED-1 did not go back to 11 ($(acc_active_ws NESTED-1))"
+CF_COMMITS=$(rfield commits)   # the two above (drag-commit counts from here)
+sleep 0.5
 
 # ---- click-sub-threshold, click --------------------------------------------------------------
 open_ov
@@ -249,9 +279,9 @@ PY
 a1=$(acc_active_ws NESTED-1)
 focus1=$(acc_activewin)
 rs=$(acc_dump | grep -a '^reorder '); sl=$(acc_dump | grep -a '^selection ')
-acc_check drag-commit "$([[ $gd == ok && $a1 == 12 && $focus1 == "$focus0" && $(acc_field commits "$rs") == 1 && $(acc_field failures "$rs") == 0 \
+acc_check drag-commit "$([[ $gd == ok && $a1 == 12 && $focus1 == "$focus0" && $(acc_field commits "$rs") == $((CF_COMMITS + 1)) && $(acc_field failures "$rs") == 0 \
   && $(acc_field ws "$sl") == 11 && $(acc_field index "$sl") == 0 && $(acc_state) == OPEN && $(ifield taken_buttons) == 0 ]]; echo $?)" \
-  "windows $gd; NESTED-1 shows $a1 (want 12); focus $focus0 -> $focus1; $(acc_field commits "$rs") commit(s), $(acc_field failures "$rs") failure(s), last $(acc_field last "$rs"); selection ws=$(acc_field ws "$sl") index=$(acc_field index "$sl"); taken_buttons=$(ifield taken_buttons)"
+  "windows $gd; NESTED-1 shows $a1 (want 12); focus $focus0 -> $focus1; $(acc_field commits "$rs") commit(s) (want $((CF_COMMITS + 1))), $(acc_field failures "$rs") failure(s), last $(acc_field last "$rs"); selection ws=$(acc_field ws "$sl") index=$(acc_field index "$sl"); taken_buttons=$(ifield taken_buttons)"
 # the renumbered active tile (11 -> 12) shows the wallpaper texture, not the live layer (§9.6)
 lw() { awk -v ws="$2" '/^monitor id=/ { on = ($3 == "name=NESTED-1") } on && $1 == "drawn" && $2 == "ws=" ws { for (i = 3; i <= NF; i++) if ($i ~ /^live_wall=/) print substr($i, 11) }' "$1"; }
 lw0=$(lw "$EV/dump-mid-drag.txt" 11); lw1=$(lw "$EV/dump-after-drag.txt" 12)
@@ -632,6 +662,24 @@ acc_check shift-repeat "$([[ $ns -ge 3 && $ncm == "$ns" && $nr -ge 3 && $(acc_fi
   "Shift+Right held 1.5 s on index 0: $ns shift(s) (want at least 3), $ncm commit(s), $nr repeat(s); the selection at index $(acc_field index "$sl") (want $ns)"
 close_ov
 cleancheck clean-after-repeat
+
+# ---- shift-zoom -----------------------------------------------------------------------------------
+# shift-zoom: the selected tile keeps its zoom across the renaming commit
+open_ov
+t0=$(acc_now)
+kb Home Right > /dev/null 2>&1; sleep 0.6
+kb shift+left > /dev/null 2>&1; sleep 0.8
+zz=$(acc_tl_since "$t0" | awk -v m="$MON1" '
+  function zof(l,  s, z) { if (!match(l, / sel=[-0-9]+/)) return ""; s = substr(l, RSTART + 5, RLENGTH - 5)
+    if (s == "-1" || !match(l, " zs=[^ ]*" )) return ""; z = substr(l, RSTART + 4, RLENGTH - 4)
+    if (!match(z, "(^|,)" s ":[0-9.]+")) return ""; z = substr(z, RSTART, RLENGTH); sub(/^,/, "", z); return z }
+  $2 == "reorder" && $3 == "commit" && / result=ok/ { c = 1; next }
+  $2 == "draw" && $0 ~ (" mon=" m " ") { z = zof($0); if (!c) last = z; else if (!after && z != "") { after = z } }
+  END { printf "%s %s", last == "" ? "-" : last, after == "" ? "-" : after }')
+read -r zb za <<< "$zz"
+close_ov
+acc_check shift-zoom "$([[ $zb != - && $za != - && ${zb%%:*} != "${za%%:*}" ]] && awk -v a="${zb#*:}" -v b="${za#*:}" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(a > 1.01 && d < 0.005)}'; echo $?)" \
+  "the selection's zoom in the last frame before the commit $zb, in the first after it $za (want the same zoom > 1 under the new id)"
 
 acc_health health
 acc_done

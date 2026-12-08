@@ -32,6 +32,16 @@
 #                  300 ms (the tile changes by more than 3 dB and its render is in the timing log)
 #   renumber       Shift+Left on 33 (M3a: 33 and 32 renamed): each tile shows the content of the
 #                  workspace now at its id (each crop nearer its new ideal than the other by >= 3 dB)
+#   big-cards      the big tile's first card while it zooms (origin 23, held at e 0.5, 0.25, 0.1)
+#                  within 8 levels per channel of the desktop's (f051985's full live blur at the
+#                  tile's scale: about 19 levels darker)
+#   nss-zoom       a floating no_screen_share mpv on the origin 35, held at e 0.9, 0.5, 0.2: no
+#                  red (grim) where the big tile draws it (<= 50 pixels; f051985 faded its box)
+#   nss-layer      a no_screen_share bottom layer on NESTED-1 adds no red (grim) to NESTED-1's
+#                  tiles but 12 (<= 50 pixels), with pictures and on the direct path
+#   stale-anim     focus while OPEN, focus just before an open, a move to another workspace while
+#                  OPEN: the tiles 1.5 s later equal a forced render (frost 0 -> 1) (>= 45 dB;
+#                  f051985 31-35 dB on the focus cases)
 #   memory         the dump's picture bytes stay under 160 MB with every board open; after a close
 #                  and keep_ms (4 s) plus the expiry timer (5 s), no picture is left
 #   fails          the dump's fails = 0 and mip_fails = 0
@@ -48,6 +58,12 @@ hl.window_rule({ name = "t12-text36", match = { class = "^t12-text36$" }, worksp
 hl.window_rule({ name = "t12-late12", match = { class = "^t12-late12$" }, workspace = "12 silent" })
 hl.window_rule({ name = "t12-secret", match = { class = "^t12-secret$" }, workspace = "34", no_screen_share = true })
 hl.window_rule({ name = "t12-edge", match = { class = "^t12-edge$" }, workspace = "22", float = true, size = { 700, 500 }, move = { 1860, 940 } })
+-- the review follow-up (started late, after the references): two bordered terminals on 16, a
+-- bottom layer with a no_screen_share rule on NESTED-1
+hl.window_rule({ name = "t12-fa", match = { class = "^t12-fa$" }, workspace = "16", border_size = 12 })
+hl.window_rule({ name = "t12-fb", match = { class = "^t12-fb$" }, workspace = "16", border_size = 12 })
+hl.layer_rule({ match = { namespace = "^t12-hidden$" }, no_screen_share = true })
+hl.window_rule({ name = "t12-secret2", match = { class = "^t12-secret2$" }, workspace = "35", float = true, size = { 600, 400 }, move = { 200, 200 }, no_screen_share = true })
 LUA
 )
 acc_scene live-light "$extra"
@@ -169,6 +185,31 @@ elif cmd == 'zoom':    # zoom DUMP1 SHOT1 DUMPZ SHOTZ WS -> psnr of the zoomed t
     sh('magick', f'{TMP}/z1s.png', '-crop', f"{tz['W']-2*i}x{tz['H']-2*i}+{i}+{i}", '+repage', f'{TMP}/z1c.png')
     sh('magick', b, '-crop', f"{tz['W']-2*i}x{tz['H']-2*i}+{i}+{i}", '+repage', f'{TMP}/zzc.png')
     print(f"{psnr(f'{TMP}/z1c.png', f'{TMP}/zzc.png'):.2f}")
+elif cmd in ('bigcard', 'deskcard'):   # bigcard DUMP SHOT WS | deskcard SHOT -> "r g b" mean of the first card (inner 80 %)
+    if cmd == 'bigcard':
+        t = tiles(sys.argv[2])[int(sys.argv[4])]; shot = sys.argv[3]; X, Y, W = t['X'], t['Y'], t['W']
+    else:
+        shot, X, Y, W = sys.argv[2], 0, 0, 2560
+    s = W / 2560; (x, y, w, h) = CARDS[0]; y += 16
+    cx, cy, cw, ch = X + (x + 0.1 * w) * s, Y + (y + 0.1 * h) * s, 0.8 * w * s, 0.8 * h * s
+    print(sh('magick', shot, '-crop', f'{cw:.0f}x{ch:.0f}+{cx:.0f}+{cy:.0f}', '+repage', '-format', '%[fx:mean.r*255] %[fx:mean.g*255] %[fx:mean.b*255]', 'info:').strip())
+elif cmd == 'bigwinred':  # bigwinred DUMP SHOT WS X Y W H -> dim-or-bright red pixels where the big tile draws a window at (X,Y,W,H)
+    t = tiles(sys.argv[2])[int(sys.argv[4])]; s = t['W'] / 2560
+    x, y, w, h = (float(v) for v in sys.argv[5:9])
+    c = f'{TMP}/bw.png'
+    sh('magick', sys.argv[3], '-crop', f'{w*s-8:.0f}x{h*s-8:.0f}+{t["X"]+x*s+4:.0f}+{t["Y"]+y*s+4:.0f}', '+repage', c)
+    print(sh('magick', c, '-fx', 'r>0.25 && r>4*g && r>4*b ? 1 : 0', '-format', '%[fx:round(mean*w*h)]', 'info:').strip())
+elif cmd == 'redtiles':  # redtiles DUMP SHOT MONITOR EXCLUDE_WS -> red pixels over that monitor's tiles but one
+    n = 0
+    for ws, t in tiles(sys.argv[2]).items():
+        if t['mon'] != sys.argv[4] or ws == int(sys.argv[5]):
+            continue
+        c = crop(sys.argv[3], t, f'{TMP}/rt.png', inset=0)
+        n += int(sh('magick', c, '-fx', 'r>0.25 && r>4*g && r>4*b ? 1 : 0', '-format', '%[fx:round(mean*w*h)]', 'info:').strip())
+    print(n)
+elif cmd == 'tilepsnr':  # tilepsnr DUMP A B WS -> psnr of one tile between two shots of one layout
+    t = tiles(sys.argv[2])[int(sys.argv[5])]
+    print(f"{psnr(crop(sys.argv[3], t, f'{TMP}/ta.png'), crop(sys.argv[4], t, f'{TMP}/tb.png')):.2f}")
 elif cmd == 'pair':    # pair DUMP SHOT REF WS -> dual-ideal psnr of one tile against one reference
     t = tiles(sys.argv[2])[int(sys.argv[5])]
     ia, ib = ideal(sys.argv[4], t, f'{TMP}/p')
@@ -296,6 +337,105 @@ acc_check renumber "$(awk -v a="$a32" -v b="$b32" -v c="$a33" -v d="$b33" 'BEGIN
   "after Shift+Left on 33: tile 32 vs old 33's content $a32 dB (vs old 32's $b32), tile 33 vs old 32's $a33 dB (vs old 33's $b33)"
 kb shift+right > /dev/null 2>&1; sleep 1.0             # back
 close_
+
+# ---- review follow-up: the big tile's cards, no_screen_share in the zoom and on layers, animated
+# window state in the stamp (review rvbpic of f051985) -------------------------------------------------
+fd="$EV/followup"; mkdir -p "$fd"
+acc_opt tile_pictures 1; sleep 0.3
+# big-cards: NESTED-2's tile 23 (a bright wallpaper, its first card clear of the floating window)
+# as the origin, held at e: its first card's mean colour vs the desktop's (the reference);
+# f051985's full live blur in the canvas made it about 19 levels darker at e 0.1
+dk=$(t12 deskcard "$EV/ref/23.ppm")
+hc dispatch 'hl.dsp.focus({ workspace = 23 })' > /dev/null; sleep 0.6
+open_ || acc_error "no OPEN (big-cards)"; sleep 0.8
+bc=""; bcw=0
+for e in 0.5 0.25 0.1; do
+  acc_opt debug_hold_e $e; sleep 0.5
+  acc_shot all "$fd/hold-$e.ppm"; acc_dump > "$fd/hold-$e.txt"
+  m=$(t12 bigcard "$fd/hold-$e.txt" "$fd/hold-$e.ppm" 23 2>/dev/null || echo "0 0 0")
+  d=$(awk -v a="$dk" -v b="$m" 'BEGIN{split(a,x," "); split(b,y," "); w=0; for(i=1;i<=3;i++){v=x[i]-y[i]; if(v<0)v=-v; if(v>w)w=v}; printf "%.1f", w}')
+  bc+="e$e:$(awk -v b="$m" 'BEGIN{split(b,y," "); printf "%.0f,%.0f,%.0f", y[1], y[2], y[3]}')(${d}) "
+  bcw=$(awk -v a="$bcw" -v b="$d" 'BEGIN{print (b > a ? b : a)}')
+done
+acc_opt debug_hold_e -1; sleep 0.5
+close_
+hc dispatch 'hl.dsp.focus({ workspace = 35 })' > /dev/null; sleep 0.6
+acc_check big-cards "$(awk -v w="$bcw" 'BEGIN{exit !(w <= 8)}'; echo $?)" \
+  "the big tile's first card while it zooms vs the desktop's ($(awk -v a="$dk" 'BEGIN{split(a,x," "); printf "%.0f,%.0f,%.0f", x[1], x[2], x[3]}')): $bc(want every channel within 8 levels)"
+# nss-zoom: a floating no_screen_share mpv at 200,200 600x400 on the focused 35, the origin held at
+# e: where the big tile draws it, grim must show no red (f051985 faded its box with 1 - e)
+acc_thaw
+client t12-secret2 mpv --no-config --wayland-app-id=t12-secret2 --no-audio --loop-file=inf --hwdec=no 'av://lavfi:color=c=red:s=640x480:r=30'
+[[ -n $(acc_wait_class t12-secret2 10) ]] || acc_error "t12-secret2 did not map"
+sleep 0.5; ACC_FREEZE_EXCEPT="bg1 bg2 bg3" acc_freeze
+open_ || acc_error "no OPEN (nss-zoom)"; sleep 0.8
+nz=""; nzw=0
+for e in 0.9 0.5 0.2; do
+  acc_opt debug_hold_e $e; sleep 0.5
+  acc_shot all "$fd/nss-$e.ppm"; acc_dump > "$fd/nss-$e.txt"
+  n=$(t12 bigwinred "$fd/nss-$e.txt" "$fd/nss-$e.ppm" 35 200 200 600 400 2>/dev/null || echo 99999); nz+="e$e:$n "
+  (( n > nzw )) && nzw=$n
+done
+acc_opt debug_hold_e -1; sleep 0.5
+close_
+acc_thaw; client_stop t12-secret2; sleep 0.5; ACC_FREEZE_EXCEPT="bg1 bg2 bg3" acc_freeze
+acc_check nss-zoom "$([[ $nzw -le 50 ]]; echo $?)" \
+  "red pixels (grim) where the zooming big tile draws a no_screen_share window: $nz(want <= 50)"
+# nss-layer: a red bottom layer with a no_screen_share rule on NESTED-1, open on both paths: the
+# red in NESTED-1's tiles (but 12, its mpv's red bar) against the same open without the layer
+open_ || acc_error "no OPEN (nss-layer base)"; sleep 0.8
+acc_shot all "$fd/layer-base.ppm"; acc_dump > "$fd/layer-base.txt"; close_
+lc=$(t12 redtiles "$fd/layer-base.txt" "$fd/layer-base.ppm" NESTED-1 12 2>/dev/null || echo 0)
+TOOLS=$("$ACC_TOOLS_SRC/build.sh" layerclient 2> /dev/null | tail -n1)
+client t12-layer "$TOOLS/layerclient" --layer bottom --namespace t12-hidden --output NESTED-1 --box 1000,500,400,300 --rects 0,0,400,300 --color ff0000ff --log "$LOGS/layer-t12.log"
+sleep 1.0
+lo=""; low=0
+for cfg in 1 0; do
+  acc_opt tile_pictures $cfg; sleep 0.3
+  open_ || acc_error "no OPEN (nss-layer $cfg)"; sleep 0.8
+  acc_shot all "$fd/layer-open$cfg.ppm"; acc_dump > "$fd/layer-open$cfg.txt"
+  n=$(t12 redtiles "$fd/layer-open$cfg.txt" "$fd/layer-open$cfg.ppm" NESTED-1 12 2>/dev/null || echo 99999); lo+="pictures=$cfg:$n "
+  (( n > low )) && low=$n
+  close_
+done
+acc_opt tile_pictures 1; sleep 0.3
+client_stop t12-layer; sleep 0.5
+acc_check nss-layer "$([[ $low -le $((lc + 50)) ]]; echo $?)" \
+  "red pixels (grim) in NESTED-1's tiles but 12 with a no_screen_share bottom layer: without it $lc, with it $lo(want <= without + 50)"
+# stale-anim: borders and geometry that animate after the event; a forced render (frost 0 -> 1)
+# is the truth. Focus while OPEN, focus just before an open, a move to another workspace while OPEN.
+acc_thaw
+client t12-fa foot --app-id=t12-fa -o colors.background=c03030 sh -c 'echo AAAA; exec sleep 100000'
+client t12-fb foot --app-id=t12-fb -o colors.background=30c030 sh -c 'echo BBBB; exec sleep 100000'
+for c in t12-fa t12-fb; do [[ -n $(acc_wait_class "$c" 10) ]] || acc_error "$c did not map"; done
+hc dispatch 'hl.dsp.focus({ workspace = 16 })' > /dev/null; sleep 0.8
+ACC_FREEZE_EXCEPT="bg1 bg2 bg3" acc_freeze
+force() { acc_opt tile_pictures_frost 0; sleep 0.3; acc_opt tile_pictures_frost 1; sleep 0.5; }
+sa=""; saw=99
+stalecase() {  # NAME WS...: shot, forced render, shot; worst tile psnr
+  local n=$1 w v; shift
+  acc_shot all "$fd/$n-stale.ppm"; acc_dump > "$fd/$n.txt"; force; acc_shot all "$fd/$n-fresh.ppm"
+  for w in "$@"; do
+    v=$(t12 tilepsnr "$fd/$n.txt" "$fd/$n-stale.ppm" "$fd/$n-fresh.ppm" "$w" 2>/dev/null || echo 0)
+    sa+="$n/$w:$v "; saw=$(awk -v a="$saw" -v b="$v" 'BEGIN{print (b < a ? b : a)}')
+  done
+}
+hc dispatch 'hl.dsp.focus({ window = "class:^t12-fb$" })' > /dev/null; sleep 1.0
+open_ || acc_error "no OPEN (stale-anim)"; sleep 0.8
+hc dispatch 'hl.dsp.focus({ window = "class:^t12-fa$" })' > /dev/null; sleep 1.5
+stalecase focus-open 16
+close_
+hc dispatch 'hl.dsp.focus({ window = "class:^t12-fb$" })' > /dev/null
+open_ || acc_error "no OPEN (stale-anim 2)"; sleep 1.2
+stalecase focus-before 16
+hc dispatch 'hl.dsp.window.move({ workspace = "17", follow = false, window = "class:^t12-fa$" })' > /dev/null; sleep 1.5
+stalecase move 16 17
+close_
+acc_check stale-anim "$(awk -v w="$saw" 'BEGIN{exit !(w >= 45)}'; echo $?)" \
+  "tiles 1.5 s after the event vs a forced render (dB): $sa(want >= 45; f051985: 31-35)"
+acc_thaw; client_stop t12-fa; client_stop t12-fb; sleep 0.5; ACC_FREEZE_EXCEPT="bg1 bg2 bg3" acc_freeze
+for mw in $orig; do hc dispatch "hl.dsp.focus({ workspace = ${mw#*:} })" > /dev/null; sleep 0.4; done
+sleep 0.4
 
 # ---- memory and expiry -----------------------------------------------------------------------------
 open_ || acc_error "no OPEN (memory)"; sleep 1.0

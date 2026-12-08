@@ -65,8 +65,10 @@ OMASPACES_NS {
 
         // Main thread: the full-size wallpaper of workspace id for mon (the likely target): decoded
         // unless it is there or on its way, uploaded once the request has stood for
-        // kFullSettleMs, or on the next pickup when now (a commit). Never blocks.
-        void wantFull(const PHLMONITOR& mon, WsNum id, bool now = false);
+        // kFullSettleMs, or on the next pickup when now (a commit). Never blocks. A request that
+        // is now or held (a reorder's renumbered active tile, §9.6) is not displaced by a later
+        // plain one of the same monitor (a selection's): it is what the close will show.
+        void wantFull(const PHLMONITOR& mon, WsNum id, bool now = false, bool hold = false);
         // Main thread: whether wallpaper(id, mon, true) would give the full-size texture (dump, tests).
         bool hasFull(WsNum id, const PHLMONITOR& mon) const;
 
@@ -192,6 +194,7 @@ OMASPACES_NS {
             Time::steady_tp since{}, uploadAt{};
             bool            failed = false; // not asked for again until the file or the size changes
             bool            now    = false; // a commit's: uploaded on the next pickup, in any state
+            bool            hold   = false; // a renumbered active's: not displaced by a plain request
         };
         static void freePixels(std::deque<SFullPixel>& d) noexcept;
         std::jthread                                          m_fullThread;
@@ -200,6 +203,9 @@ OMASPACES_NS {
         std::vector<SFullDone>                                m_fullDone;         // guarded by m_mutex
         bool                                                  m_fullBusy = false; // guarded by m_mutex
         std::unordered_map<MONITORID, SFullWant>              m_fullWanted;       // main thread
+        // main thread: requests made before the first asset read applied (no paths yet), asked
+        // again by apply() (review rvbmerge: they were dropped and never asked again)
+        std::unordered_map<MONITORID, std::pair<WsNum, bool>> m_fullPending;
         std::unordered_map<MONITORID, std::deque<SFullTex>>   m_full;             // main thread, most recently wanted first
         std::unordered_map<MONITORID, std::deque<SFullPixel>> m_fullPix;          // main thread, newest first
         uint64_t                                              m_fullUploads = 0, m_fullDecodes = 0, m_fullReused = 0;

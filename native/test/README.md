@@ -12,8 +12,8 @@ screenshots go to `~/.cache/`, never into the repository.
 | `accept.sh PLUGIN.so [--quick\|--full] [--only T1,T4,...]` | the M1 acceptance suite (design §11.2) and the tests added since: T1 ... T8, T10, T9, then T11 (M3a) and T12 (M2), one after another |
 | `t1_latency.sh` ... `t8_perf.sh`, `t10_smooth_live.sh` | the acceptance tests T1 ... T8 and T10, each `PLUGIN.so [--quick\|--full]` |
 | `t9_load.sh [--fake] [--real] [--symgate]` | T9: build, load and recovery of the current tree (`load.sh`, `unload.sh`, `symgate.sh`) |
-| `t11_reorder.sh PLUGIN.so [--quick\|--full]` | T11: reorder (M3a, design §9.6): drag and Shift+arrows, the renumbering, its aborts |
-| `t12_quality.sh PLUGIN.so [--quick\|--full]` | T12: tile pictures (M2, design §7.8): quality against the ideal downscale, freshness, frost, zoom, no_screen_share, memory |
+| `t11_reorder.sh PLUGIN.so [--quick\|--full]` | T11: reorder (M3a, design §9.6): drag and Shift+arrows, the renumbering, its aborts, the zoom across a renumber, the renumbered active's full-size wallpaper at the close |
+| `t12_quality.sh PLUGIN.so [--quick\|--full]` | T12: tile pictures (M2, design §7.8): quality against the ideal downscale, freshness (also after animations), frost (also in the zooming big tile), zoom, no_screen_share (windows, layers, the zoom), memory |
 | `review_regress.sh PLUGIN.so` | the hardening review's findings that the harness can show (LT-01, LT-03, RR-01, RR-02, RR-03, RR-04, IN-01, IN-02, IN-06) and gap c of M1; one live-light instance, about 40 s |
 | `lib/acc.sh` | the code T1 ... T8 share (instance, scene, load, checks, report) |
 | `harness/` | the nested Hyprland harness and its scenes |
