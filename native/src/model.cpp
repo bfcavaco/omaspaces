@@ -36,7 +36,7 @@ OMASPACES_NS {
             }
             if (f.seen && f.dev == st.st_dev && f.ino == st.st_ino && f.size == st.st_size && f.mtime.tv_sec == st.st_mtim.tv_sec && f.mtime.tv_nsec == st.st_mtim.tv_nsec)
                 return f.blocks;
-            f       = SBlockFile{.seen = true, .dev = st.st_dev, .ino = st.st_ino, .size = st.st_size, .mtime = st.st_mtim};
+            f       = SBlockFile{.seen = true, .dev = st.st_dev, .ino = st.st_ino, .size = st.st_size, .mtime = st.st_mtim, .blocks = {}};
             const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0)
                 return f.blocks;
@@ -317,8 +317,8 @@ OMASPACES_NS {
                 tp.wallA         = 0.9F;
                 // QML's z (Service.qml:1557): the zoomed tile (highlighted, not active) above
                 // the others at 0, which keep their index order (also one shrinking back).
-                // D18: the active tile too, once the selection has moved since the open.
-                if (tp.selected && (!tp.active || g->navigated))
+                // D18, D19: the active tile too.
+                if (tp.selected)
                     zoomIdx = i;
             }
             tp.grey          = grey;

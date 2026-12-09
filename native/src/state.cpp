@@ -120,28 +120,19 @@ OMASPACES_NS {
             }
         }
 
-        bool isActiveTile(MONITORID mon, WsNum ws) {
-            const auto m = monitorById(mon);
-            if (!m || !m->m_activeWorkspace)
-                return false;
-            const auto id = m->m_activeWorkspace->numberedID();
-            return id && *id == ws;
-        }
-
         // The zoom tile (mon, ws) goes to: QML's zoomed (Service.qml:1506) is highlighted &&
         // !isActive && !entering && !isOrigin. QML sets entering at every close, with or without
         // a chosen tile (Service.qml:815), so no tile keeps its zoom while CLOSING; isOrigin is
         // the big tile while OPENING (model.cpp).
         float zoomTarget(MONITORID mon, WsNum ws) {
-            // D18 (the user's choice, unlike QML): the active tile zooms too once the selection
-            // has moved since the open; before that it is the open's own selection, at 1.
-            if (!g->sel.shown || g->sel.monitor != mon || g->sel.workspace != ws || (!g->navigated && isActiveTile(mon, ws)))
+            // D18 (the user's choice, unlike QML): the active tile zooms like any selection, from
+            // the open on (D19): the open's own selection starts at kSelZoom (toggle), and the big
+            // tile blends it in with the reveal (model.cpp), so it shrinks straight to its zoomed
+            // place with no bump at the end.
+            if (!g->sel.shown || g->sel.monitor != mon || g->sel.workspace != ws)
                 return 1.F;
             if (g->state == EState::CLOSING)
                 return 1.F;
-            if (g->state != EState::OPEN)
-                if (const auto it = g->big.find(mon); it != g->big.end() && it->second == ws)
-                    return 1.F;
             return kSelZoom;
         }
     }
@@ -306,11 +297,14 @@ OMASPACES_NS {
                     g->big = activePerMonitor();
                     g->switched.clear();
                     g->coverUntil.reset();
-                    // The selection is the active tile, which is drawn at 1: no tile is zoomed,
-                    // so a switch while open starts every tile from the zoom it shows.
+                    // The selection is the active tile, zoomed from the start (D19): its zoom is
+                    // already at kSelZoom and the big tile blends it in with the reveal, so the
+                    // open ends on the zoomed tile without a spring.
                     g->sel    = focusedActive();
                     g->navigated = false;
                     g->tileZoom.clear();
+                    if (g->sel.shown && g->sel.workspace > 0)
+                        g->tileZoom.emplace(std::pair{g->sel.monitor, g->sel.workspace}, SAnim::constant(kSelZoom));
                     g->zoom   = SAnim{.from = 1, .to = 0, .durMs = openMs(), .start = t0, .kind = ECurve::BEZIER, .bez = &g->openCurve};
                     g->others = SAnim::constant(1);
                     g->decor  = SAnim::constant(0);
@@ -469,8 +463,7 @@ OMASPACES_NS {
         if (!s || s->monitor != mon->m_id || s->workspace != *id)
             return; // not a tile of that monitor's board
         tlog("follow", "mon={} ws={} from_mon={} from_ws={}", s->monitor, s->workspace, g->sel.monitor, g->sel.workspace);
-        // A switch from outside is not navigation (D18): the new active tile zooms only if the
-        // user had already moved the selection in this open.
+        // A switch from outside is not navigation; the new active tile zooms in as the selection.
         const bool navigated = g->navigated;
         select(*s, Time::steadyNow());
         g->navigated = navigated;
