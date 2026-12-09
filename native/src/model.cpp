@@ -1,11 +1,80 @@
 #include "model.hpp"
 #include "state.hpp"
 #include "reorder.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <map>
 
 OMASPACES_NS {
     namespace {
         int blockOf(int64_t id) {
             return static_cast<int>((id - 1) / kSlots);
+        }
+
+        // Omarchy's connector -> block records ($XDG_STATE_HOME/omarchy/monitors/workspaces,
+        // "<block>\t<connector>\t<description>" per line), read as the bar's Workspaces.qml reads
+        // them. Re-read only when the file's identity, size or mtime changes (one stat per call).
+        struct SBlockFile {
+            bool                       seen  = false;
+            dev_t                      dev   = 0;
+            ino_t                      ino   = 0;
+            off_t                      size  = -1;
+            timespec                   mtime = {};
+            std::map<std::string, int> blocks;
+        };
+
+        const std::map<std::string, int>& monitorBlocks() {
+            static SBlockFile f;
+            const char*       x    = getenv("XDG_STATE_HOME");
+            const char*       home = getenv("HOME");
+            const std::string path = (x && *x ? std::string{x} : std::string{home && *home ? home : "/"} + "/.local/state") + "/omarchy/monitors/workspaces";
+            struct stat       st{};
+            if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (1 << 16)) {
+                f = SBlockFile{};
+                return f.blocks;
+            }
+            if (f.seen && f.dev == st.st_dev && f.ino == st.st_ino && f.size == st.st_size && f.mtime.tv_sec == st.st_mtim.tv_sec && f.mtime.tv_nsec == st.st_mtim.tv_nsec)
+                return f.blocks;
+            f       = SBlockFile{.seen = true, .dev = st.st_dev, .ino = st.st_ino, .size = st.st_size, .mtime = st.st_mtim};
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+                return f.blocks;
+            std::string text;
+            char        buf[4096];
+            for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) != 0 && text.size() <= (1 << 16);) {
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    break;
+                }
+                text.append(buf, static_cast<size_t>(n));
+            }
+            ::close(fd);
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t eol = text.find('\n', pos);
+                if (eol == std::string::npos)
+                    eol = text.size();
+                const std::string_view line{text.data() + pos, eol - pos};
+                pos               = eol + 1;
+                const size_t t1   = line.find('\t');
+                const size_t t2   = t1 == std::string_view::npos ? t1 : line.find('\t', t1 + 1);
+                if (t1 == 0 || t1 == std::string_view::npos || t1 > 6 || t2 == std::string_view::npos || t2 == t1 + 1)
+                    continue; // as the bar: at least three fields and a connector
+                int  v  = 0;
+                bool ok = true;
+                for (char c : line.substr(0, t1)) {
+                    if (c < '0' || c > '9') {
+                        ok = false;
+                        break;
+                    }
+                    v = v * 10 + (c - '0');
+                }
+                if (ok)
+                    f.blocks[std::string{line.substr(t1 + 1, t2 - t1 - 1)}] = v;
+            }
+            return f.blocks;
         }
 
         CBox lerpBox(const CBox& a, const CBox& b, double e) {
@@ -105,7 +174,11 @@ OMASPACES_NS {
             activeId = mon->m_activeWorkspace->numberedID();
         if (activeId && *activeId == 0)
             activeId.reset();
-        const int     block = activeId ? blockOf(*activeId) : 0;
+        // The bar's block (Workspaces.qml): Omarchy's record for this connector, else the block of
+        // the workspace the monitor shows.
+        int block = activeId ? blockOf(*activeId) : 0;
+        if (const auto& rec = monitorBlocks(); rec.contains(mon->m_name))
+            block = rec.at(mon->m_name);
         const int64_t base  = static_cast<int64_t>(block) * kSlots;
 
         std::array<WsNum, kMaxTiles> ids{};

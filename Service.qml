@@ -449,12 +449,43 @@ Item {
     return name.length > 24 ? name.slice(0, 23) + "…" : name
   }
 
+  // Connector -> block, from the file Omarchy keeps them in, read as the bar
+  // reads it (Workspaces.qml).
+  property var monitorBlocks: ({})
+
+  function readBlocks(text) {
+    var next = {}
+    var lines = String(text || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var fields = lines[i].split("\t")
+      if (fields.length >= 3 && fields[1] !== "") next[fields[1]] = parseInt(fields[0], 10)
+    }
+    root.monitorBlocks = next
+  }
+
+  FileView {
+    path: Commons.Color.stateHome + "/omarchy/monitors/workspaces"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.readBlocks(text())
+    onLoadFailed: root.readBlocks("")
+  }
+
+  // The bar's block for a monitor: Omarchy's record for its connector, else
+  // the block of the workspace it shows.
+  function blockFor(monitor) {
+    var block = monitor ? root.monitorBlocks[monitor.name] : undefined
+    if (block !== undefined && !isNaN(block)) return block
+    var activeId = monitor && monitor.activeWorkspace ? monitor.activeWorkspace.id : 0
+    return activeId > 0 ? root.blockOf(activeId) : 0
+  }
+
   // The monitor's own block (the first five, then any others that exist) and
   // any guests from other blocks, as the bar lists them.
   function workspaceIdsFor(monitor) {
     var name = monitor.name
-    var activeId = monitor.activeWorkspace ? monitor.activeWorkspace.id : 0
-    var block = activeId > 0 ? root.blockOf(activeId) : 0
+    var block = root.blockFor(monitor)
     var base = block * root.slots
     var ids = [base + 1, base + 2, base + 3, base + 4, base + 5]
     var guests = []
@@ -1139,7 +1170,7 @@ Item {
     if (idx < 0 || idx >= list.length || list.length < 2) return
     var removed = list[idx].id
     var mon = Hyprland.monitors.values.filter(function(m) { return m.name === root.selMonitor })[0]
-    var block = mon && mon.activeWorkspace ? root.blockOf(mon.activeWorkspace.id) : root.blockOf(removed)
+    var block = mon ? root.blockFor(mon) : root.blockOf(removed)
     var mapping = {}
     if (root.blockOf(removed) !== block) {
       mapping[removed] = list[idx - 1].id
