@@ -1,8 +1,9 @@
 # Omaspaces native
 
 A Hyprland 0.57.2 plugin (C++) that draws the Omaspaces workspace overview inside
-the compositor, in place of the QML overlay of the Omarchy shell plugin in the
-folder above. The windows in the tiles are Hyprland's own live surfaces, drawn
+the compositor. It replaced the QML plugin of the Omarchy shell that used to be in
+the folder above (git history has it; "QML" in the code and the design notes is that
+one, whose look and behaviour it follows). The windows in the tiles are Hyprland's own live surfaces, drawn
 scaled into each tile during the normal render pass: they stay live (videos keep
 playing, hidden workspaces included, while the overview is open), there are no
 screenshots to wait for, and the zoom is a pure function of time anchored to the
@@ -29,8 +30,8 @@ shadows, the active frame, culling, the drawn-or-cancel watchdog. Stage 2:
 - actions (`src/actions.cpp`): arrows, Tab, Home/End and Alt+Left/Right across
   monitors, Return/Space/click commit, the switch without Hyprland's slide (also
   to a workspace that does not exist yet), the M1 cover;
-- safety: the lock cancels at once (keys go to the lock screen), a mapped QML
-  overlay (`bfcavaco-omaspaces` layer) cancels and declines, outputs added and
+- safety: the lock cancels at once (keys go to the lock screen), a mapped
+  `bfcavaco-omaspaces` layer (the old QML overlay) cancels and declines, outputs added and
   removed in every state, config reload, unload and `exit` while open;
 - scripts: `load.sh` (login-time load with a crash-loop guard, kill switch,
   staleness gates and a smoke test per new build), `unload.sh` (rollback),
@@ -47,7 +48,7 @@ after the user's OK.
 | `build.sh` | builds `~/.local/lib/hyprland/omaspaces-native-<id>.so` (objects in `~/.cache/omaspaces-native/obj`), runs `symgate.sh`, prints the path |
 | `symgate.sh` | fails a build that holds private copies of Hyprland's globals, does not export the three entry points, or exports a symbol of ours |
 | `load.sh` | loads the build into the running Hyprland at login, after the crash-loop guard, the kill switch, the staleness gates and the smoke test (see Recovery and its header) |
-| `unload.sh` | unloads the loaded build at once (rollback); Alt+Up then falls back to QML |
+| `unload.sh` | unloads the loaded build at once (rollback); Alt+Up then has no overview |
 | `docs/status.md` | what works, the measured numbers, what is missing, O1-O26, how to run the tests |
 | `docs/live-trial.md` | the runbook for the first live trial: preconditions, load, the runtime bind, measurements on real page flips, rollback, after a crash |
 | `src/main.cpp` | entry points, API-hash and `dladdr` checks, listeners, the unload order |
@@ -135,9 +136,9 @@ from the instance's XDG folders, like on the desktop:
 
 | | |
 |---|---|
-| Lua | `hl.plugin.omaspaces.toggle([open])` returns `handled` (false when declined: broken, locked, direct scanout, QML overlay open); `hl.plugin.omaspaces.state()` returns `{ open, state, broken, build, monitors = { { name, active, workspaces } } }` |
+| Lua | `hl.plugin.omaspaces.toggle([open])` returns `handled` (false when declined: broken, locked, direct scanout, old QML overlay open); `hl.plugin.omaspaces.state()` returns `{ open, state, broken, build, monitors = { { name, active, workspaces } } }` |
 | hyprctl | `hyprctl omaspaces toggle\|open\|close\|state\|dump`; the dump's `hooks` line counts what the build registered in Hyprland and took out again (bus and signal listeners, event-loop timers, tracked doLaters, key handler pushes, seat grabs, Lua functions, the hyprctl command, the bus event) |
-| Socket2 | `openlayer>>bfcavaco-omaspaces` and `closelayer>>bfcavaco-omaspaces` (what the QML overlay sends), `omaspaces>>opened`, `omaspaces>>closed` |
+| Socket2 | `openlayer>>bfcavaco-omaspaces` and `closelayer>>bfcavaco-omaspaces` (what the QML overlay sent; other shell plugins listen for them), `omaspaces>>opened`, `omaspaces>>closed` |
 | bus | `omaspaces.toggled` (bool), also usable from Lua: `hl.on("omaspaces.toggled", fn)`. Registering it is the one-instance check: a second build refuses to load |
 
 Options (`hl.config({ plugin = { omaspaces = { name = value } } })`):
@@ -174,7 +175,7 @@ reports the full-size textures (`full mon= ws= want=` and `uploaded=`). Capped a
 State folder: `~/.local/state/omaspaces/` (below, `ST`).
 
 - `touch ~/.local/state/omaspaces/native-disabled`, also from a TTY: `load.sh`
-  then loads nothing at the next login, and Alt+Up stays with the QML overlay.
+  then loads nothing at the next login, and Alt+Up has no overview.
   `load.sh` checks it again right before it loads, so it also stops a run in progress.
 - `unload.sh` unloads the loaded build at once (also from a TTY).
 - The plugin writes `<id> <instance>` to `ST/clean-exit` when it is unloaded and when
@@ -197,11 +198,11 @@ State folder: `~/.local/state/omaspaces/` (below, `ST`).
 - A new id runs `test/smoke.sh` once before its first load (a nested sway and
   Hyprland, about 15 s): a pass records the id in `ST/smoke-ok`, a failure strikes it,
   and a test that could not run refuses this time without a strike.
-- Every refusal sends a notification and leaves Alt+Up on QML. The log is `ST/load.log`
+- Every refusal sends a notification and leaves Alt+Up without an overview. The log is `ST/load.log`
   (rotated at 1 MB, one old copy). The `OMASPACES_*` variables that replace each external
   effect in tests are listed in `load.sh`'s header.
 - Inside the plugin: an exception in any entry point cancels the overview; three mark it
-  broken for the session (it then declines every toggle, so the bind falls back to QML).
+  broken for the session (it then declines every toggle until it is loaded again).
   Two rendered frames without our draw stage, or rendered frames but none drawn 100 ms
   after opening, also mark it broken; no frame at all in those 100 ms cancels the open.
   A session lock cancels it at once, and nothing is drawn while locked.

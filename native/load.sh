@@ -3,7 +3,7 @@
 #
 # Started in the background by the Hyprland autostart:
 #   o.exec_on_start("/home/bfcavaco/Work/OMASPACES/native/load.sh")
-# Every refusal sends a desktop notification and leaves Alt+Up on the QML overview. Nothing
+# Every refusal sends a desktop notification and leaves Alt+Up without an overview. Nothing
 # is loaded unless every step below passes. Log: $ST/load.log (rotated at 1 MB, one old copy).
 #
 #   0. One load.sh at a time (flock on $ST/load.lock; a second one exits). The state files
@@ -111,7 +111,7 @@ on_err() {
   local rc=$? line=$1
   trap - ERR
   [[ $BASHPID == "$MAINPID" ]] || exit "$rc"   # only the main shell reports
-  note critical "load.sh falhou (linha $line, código $rc); ver $LOG. Alt+Up continua no QML."
+  note critical "load.sh falhou (linha $line, código $rc); ver $LOG. Alt+Up fica sem o mosaico."
   exit "$rc"
 }
 trap 'on_err $LINENO' ERR
@@ -153,7 +153,7 @@ listed_ids() {
 kill_switch() {
   if [[ -e $ST/native-disabled ]]; then
     echo "kill switch: $ST/native-disabled${1:+ ($1)}"
-    note low "Omaspaces nativo desligado ($ST/native-disabled existe); Alt+Up usa o QML."
+    note low "Omaspaces nativo desligado ($ST/native-disabled existe); Alt+Up fica sem o mosaico."
     exit 0
   fi
 }
@@ -293,7 +293,7 @@ echo "gates: ok (pid $pid, abiHash $abi, build-id $b_run)"
 # 4. Build (only when the id changed); a struck id stops here.
 echo "build: $BUILD"
 if ! so_out=$(env -u OMASPACES_BUILD_SALT "$BUILD" 9>&- 3>&-); then   # the real id, never a test salt
-  note normal "Não carregado: a compilação falhou; ver $LOG. Alt+Up continua no QML."
+  note normal "Não carregado: a compilação falhou; ver $LOG. Alt+Up fica sem o mosaico."
   exit 1
 fi
 so=$(tail -n1 <<< "$so_out")
@@ -304,7 +304,7 @@ fi
 id=${BASH_REMATCH[1]}
 echo "build: $so"
 if has_line "$ST/strikes" "$id"; then
-  note normal "O build $id está bloqueado ($ST/strikes, ver o README); não foi carregado. Alt+Up continua no QML."
+  note normal "O build $id está bloqueado ($ST/strikes, ver o README); não foi carregado. Alt+Up fica sem o mosaico."
   exit 0
 fi
 
@@ -324,7 +324,7 @@ else
   case $rc in
     0) echo "$id" >> "$ST/smoke-ok"; fresh=1 ;;
     1) strike "$id" "the smoke test failed"
-       note critical "O build $id falhou o teste no harness e foi bloqueado; não foi carregado. Ver $LOG. Alt+Up continua no QML."
+       note critical "O build $id falhou o teste no harness e foi bloqueado; não foi carregado. Ver $LOG. Alt+Up fica sem o mosaico."
        exit 0 ;;
     *) note normal "Não foi possível testar o build $id no harness (código $rc); não foi carregado. Ver $LOG."
        exit 0 ;;
@@ -387,7 +387,7 @@ if (( ! listed )); then
   fi
   strike "$id" "not listed after the load: $out"
   rm -f "$ST/session"
-  note critical "O build $id não ficou carregado (${out:0:160}); foi bloqueado. Ver o log do Hyprland. Alt+Up continua no QML."
+  note critical "O build $id não ficou carregado (${out:0:160}); foi bloqueado. Ver o log do Hyprland. Alt+Up fica sem o mosaico."
   exit 1
 fi
 put session "loaded $id $HIS $boot $(date +%s)"

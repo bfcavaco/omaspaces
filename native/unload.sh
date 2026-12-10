@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # unload.sh: unload the Omaspaces native build from the running Hyprland (rollback, design 5.4).
-# Alt+Up falls back to the QML overview at once (the bind looks the Lua function up per press).
+# Alt+Up then has no overview (the bind looks the Lua function up per press).
 #
 #   native/unload.sh            from the session, or from a TTY (the instance then comes from
 #                               $ST/loaded-path, the one load.sh loaded into)
@@ -99,6 +99,6 @@ echo "unload $path: $out"
 if ! ids2=$(listed_ids); then fail "o Hyprland não respondeu depois de descarregar"; fi
 [[ -z $ids2 ]] || fail "o build $(tr '\n' ' ' <<< "$ids2" | sed 's/ $//') continua carregado (${out:-sem resposta})"
 forget
-say "build $(tr '\n' ' ' <<< "$ids" | sed 's/ $//') descarregado; Alt+Up usa o QML"
-notify low "Build $(tr '\n' ' ' <<< "$ids" | sed 's/ $//') descarregado; Alt+Up usa o QML."
+say "build $(tr '\n' ' ' <<< "$ids" | sed 's/ $//') descarregado; Alt+Up fica sem o mosaico"
+notify low "Build $(tr '\n' ' ' <<< "$ids" | sed 's/ $//') descarregado; Alt+Up fica sem o mosaico."
 exit 0
