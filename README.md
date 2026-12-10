@@ -23,6 +23,8 @@ own workspaces, with each window in place and live.
   switches, <kbd>Esc</kbd> or <kbd>Alt</kbd>+<kbd>↑</kbd> closes.
 - **Reorder**: drag a tile onto another tile of the same monitor, or press <kbd>Shift</kbd>+arrows. The two
   workspaces swap their windows, so the workspace moves to that place.
+- **Remove**: <kbd>Delete</kbd> removes the selected workspace: its windows join the one before it and the
+  later ones move back a place. It needs [a function in your Hyprland config](#removing-workspaces-with-delete).
 - **Per-workspace wallpapers**: if `~/.config/omarchy/workspace-backgrounds.json` gives a workspace its
   own wallpaper (`{ "workspaces": { "<id>": { "path": "…" } } }`), its tile shows it.
 - Follows the Omarchy theme.
@@ -65,11 +67,42 @@ o.bind("ALT + UP", "Workspace overview", function()
 end, { dont_inhibit = true })
 ```
 
+### Removing workspaces with Delete
+
+<kbd>Delete</kbd> calls the Lua function `omaspaces_remove(monitor_id, workspace_id)` of your config, so it can
+share the rules of your own shortcuts; returning `false` refuses. Wallpapers do not follow in this one:
+
+```lua
+function omaspaces_remove(mon, id)
+  local monitor
+  for _, m in ipairs(hl.get_monitors()) do if m.id == mon then monitor = m end end
+  if not monitor then return false end
+  local block, map = (monitor.active_workspace.id - 1) // 10, {}
+  if (id - 1) // 10 ~= block then
+    map[id] = block * 10 + 5
+  else
+    map[id] = math.max(id - 1, block * 10 + 1)
+    for k = id + 1, block * 10 + 10 do map[k] = k - 1 end
+  end
+  local moves = {}
+  for _, w in ipairs(hl.get_windows()) do
+    local to = w.workspace and map[w.workspace.id]
+    if to and to ~= w.workspace.id then moves[#moves + 1] = { w.address, to } end
+  end
+  for _, m in ipairs(moves) do
+    hl.dispatch(hl.dsp.window.move({ workspace = tostring(m[2]), follow = false, window = "address:" .. m[1] }))
+  end
+  local to = map[monitor.active_workspace.id]
+  if to then hl.dispatch(hl.dsp.focus({ workspace = tostring(to) })) end
+  return true
+end
+```
+
 ### Coming from the shell plugin
 
 Omaspaces used to be a QML plugin for the Omarchy shell (up to version 1.x, in the git history). It is
 gone; `omarchy plugin remove bfcavaco.omaspaces` uninstalls it. Delete its <kbd>Alt</kbd>+<kbd>↑</kbd>
-bind and `bfcavaco-omaspaces` layer rule too. Removing a workspace with <kbd>Delete</kbd> went with it.
+bind and `bfcavaco-omaspaces` layer rule too.
 
 ## Turn it off
 

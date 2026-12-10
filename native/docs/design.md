@@ -707,7 +707,7 @@ Keys are taken with a handler on `g_pSeatManager->m_keyboardEventHandlers` (`Sea
 | Home, End | First or last tile; pressed again, on to the neighbouring monitor |
 | Return, KP_Enter, space | Commit the selection |
 | Shift+arrows | Move the selected tile one place (Left, Right) or one row (Up, Down) within its block, and commit (M3a, §9.6) |
-| Delete | Remove (M3b; until then, Alt+Shift+Up opens QML for it) |
+| Delete | Remove (M3b): calls the Lua global `omaspaces_remove(monitor_id, workspace_id)`, see T15 |
 | First arrow after the pointer hid the selection | Only shows the selection again |
 | Any other key | Swallowed without action |
 

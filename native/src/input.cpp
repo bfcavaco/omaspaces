@@ -40,6 +40,7 @@ OMASPACES_NS {
             COMMIT,
             MOVE,
             SHIFT, // reorder: the selected tile one place (dx) or one row (dy), M3a
+            REMOVE, // Delete: the selected workspace, M3b
         };
 
         struct SKeyAction {
@@ -70,12 +71,13 @@ OMASPACES_NS {
                 case EKey::COMMIT: return "commit";
                 case EKey::MOVE: return moveName(a.move);
                 case EKey::SHIFT: return a.dy < 0 ? "shift_up" : a.dy > 0 ? "shift_down" : a.dx < 0 ? "shift_left" : "shift_right";
+                case EKey::REMOVE: return "remove";
             }
             return "?";
         }
 
         // §9.1, in the order of Service.qml's Keys.onPressed: Escape; Alt+Up; Alt+Left/Right;
-        // Shift+arrows (reorder, M3a); arrows; Delete (remove: M3b, nothing yet); Home; End; Tab;
+        // Shift+arrows (reorder, M3a); arrows; Delete (remove, M3b; without modifiers); Home; End; Tab;
         // Backtab; Return, Enter, Space. Every other key is swallowed without action.
         SKeyAction actionFor(xkb_keysym_t sym, Input::ModifierMask mods) {
             const bool alt   = static_cast<bool>(mods & Input::HL_MODIFIER_ALT);
@@ -109,6 +111,11 @@ OMASPACES_NS {
                 case XKB_KEY_KP_Home: return {.what = EKey::MOVE, .move = EMove::HOME};
                 case XKB_KEY_End:
                 case XKB_KEY_KP_End: return {.what = EKey::MOVE, .move = EMove::END};
+                case XKB_KEY_Delete:
+                case XKB_KEY_KP_Delete:
+                    if (mods & (Input::HL_MODIFIER_SHIFT | Input::HL_MODIFIER_CTRL | Input::HL_MODIFIER_ALT | Input::HL_MODIFIER_META))
+                        return {};
+                    return {.what = EKey::REMOVE}; // never repeats: one press, one workspace
                 case XKB_KEY_Tab: return {.what = EKey::MOVE, .move = EMove::RIGHT, .repeats = true};
                 case XKB_KEY_ISO_Left_Tab: return {.what = EKey::MOVE, .move = EMove::LEFT, .repeats = true};
                 case XKB_KEY_Return:
@@ -128,6 +135,7 @@ OMASPACES_NS {
                 case KEY_RIGHT: return XKB_KEY_Right;
                 case KEY_HOME: return XKB_KEY_Home;
                 case KEY_END: return XKB_KEY_End;
+                case KEY_DELETE: return XKB_KEY_Delete;
                 case KEY_TAB: return shift ? XKB_KEY_ISO_Left_Tab : XKB_KEY_Tab;
                 case KEY_ENTER: return XKB_KEY_Return;
                 case KEY_KPENTER: return XKB_KEY_KP_Enter;
@@ -261,6 +269,10 @@ OMASPACES_NS {
                     actions::move(a.move, keyAnchor(Time::steadyNow()));
                     if (a.repeats && openish())
                         startRepeat(e.keycode, kb);
+                    return;
+                case EKey::REMOVE:
+                    ++in.keysActed;
+                    actions::removeSelection(keyAnchor(Time::steadyNow()));
                     return;
                 case EKey::SHIFT:
                     ++in.keysActed;

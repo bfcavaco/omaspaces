@@ -151,6 +151,7 @@ OMASPACES_NS {
                 g->closedLater.reset();
                 g->input.releaseLater.reset();
                 g->input.leaveLater.reset();
+                g->input.removeLater.reset();
                 g->live.reassertLater.reset();
                 g->live.reassertPending = false;
                 g->reorder.commitLater.reset();

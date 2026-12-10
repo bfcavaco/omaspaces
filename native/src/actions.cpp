@@ -1,6 +1,9 @@
 #include "actions.hpp"
 #include "state.hpp"
 #include "guard.hpp"
+#include "hooks.hpp"
+#include "input.hpp"
+#include "reorder.hpp"
 
 OMASPACES_NS {
     namespace {
@@ -210,6 +213,53 @@ OMASPACES_NS {
                 commit(*s);
             else
                 closeOverview("commit without a board");
+        }
+
+        void removeSelection(Time::steady_tp t) {
+            if (g->state != EState::OPEN || reorder::busy() || g->input.removeLater)
+                return;
+            const auto cur = resolve(g->sel);
+            if (!cur)
+                return;
+            if (!g->sel.shown) {
+                SSelection s = *cur;
+                s.shown      = true;
+                select(s, t);
+                return;
+            }
+            g->input.removeLater = hooks::doLater([pressed = *cur] {
+                const SSelection sel = pressed; // ours: the reset below may destroy the capture
+                guarded("remove", [&] {
+                    if (!g)
+                        return;
+                    g->input.removeLater.reset();
+                    if (g->state != EState::OPEN || reorder::busy())
+                        return;
+                    SNav nav;
+                    buildNav(nav);
+                    int        mi = -1, i = -1;
+                    const auto now = resolveIn(nav, sel, mi, i);
+                    if (!now || now->monitor != sel.monitor || now->workspace != sel.workspace || nav.at(mi).board.n < 2)
+                        return; // the board changed since the press
+                    const SSelection next = tile(nav.at(mi), std::max(i - 1, 0));
+                    const auto       out  = HyprlandAPI::invokeHyprctlCommand(
+                        "eval", std::format("assert(assert(omaspaces_remove, 'no omaspaces_remove function')({}, {}) ~= false, 'refused')", sel.monitor, sel.workspace));
+                    const bool ok = out.starts_with("ok");
+                    tlog("remove", "mon={} ws={} next={} ok={} out=\"{}\"", sel.monitor, sel.workspace, next.workspace, ok ? 1 : 0, ok ? "" : out);
+                    if (!ok) {
+                        if (out.find("no omaspaces_remove") != std::string::npos)
+                            notifyOnce("remove", "Delete needs the Lua function omaspaces_remove (see the README)");
+                        else if (out.find("refused") == std::string::npos)
+                            logErr("remove of workspace {}: {}", sel.workspace, out);
+                        return;
+                    }
+                    if (g->state != EState::OPEN)
+                        return;
+                    select(next, Time::steadyNow());
+                    reconcileZoom(Time::steadyNow());
+                    damageAll();
+                });
+            });
         }
 
         bool switchTo(MONITORID monId, WsNum id) {

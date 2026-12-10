@@ -21,7 +21,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 usage() { echo "usage: accept.sh PLUGIN.so [--quick|--full] [--only T1,T4,...]" >&2; exit 2; }
-SO="" MODE=quick ONLY="T1,T2,T3,T4,T5,T6,T7,T8,T10,T9,T11,T12"
+SO="" MODE=quick ONLY="T1,T2,T3,T4,T5,T6,T7,T8,T10,T9,T11,T12,T15"
 while (( $# )); do
   case $1 in
     --quick) MODE=quick ;;
@@ -43,11 +43,11 @@ LOG="$LOGDIR/$(date +%Y%m%d-%H%M%S)-$MODE.log"
 
 declare -A SCRIPT=([T1]=t1_latency.sh [T2]=t2_smooth.sh [T3]=t3_live.sh [T4]=t4_double.sh [T5]=t5_handover.sh
                    [T6]=t6_input.sh [T7]=t7_robust.sh [T8]=t8_perf.sh [T9]=t9_load.sh [T10]=t10_smooth_live.sh
-                   [T11]=t11_reorder.sh [T12]=t12_quality.sh)
+                   [T11]=t11_reorder.sh [T12]=t12_quality.sh [T15]=t15_remove.sh)
 rows=() bad=0 t_all=$(date +%s)
 {
   echo "accept.sh: build $(basename "$SO"), mode $MODE, tests $ONLY, prefix $PREFIX"
-  for t in T1 T2 T3 T4 T5 T6 T7 T8 T10 T9 T11 T12; do
+  for t in T1 T2 T3 T4 T5 T6 T7 T8 T10 T9 T11 T12 T15; do
     [[ ",$ONLY," == *",$t,"* ]] || continue
     t0=$(date +%s)
     out=$(mktemp)

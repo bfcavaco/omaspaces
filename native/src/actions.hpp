@@ -30,6 +30,13 @@ OMASPACES_NS {
         // Enter, Space: commit the (resolved) selection, shown or not, as QML does.
         void commitSelection();
 
+        // Delete (M3b): remove the selected tile's workspace. Which windows go where is the user's
+        // configuration's: the Lua global omaspaces_remove(monitor_id, workspace_id), shared with
+        // its other shortcuts, called from a tracked doLater (never inside the key dispatch). The
+        // tile before it is selected then, unless the function raised an error or returned false.
+        // A hidden selection is only shown; ignored while a tile is dragged or settles.
+        void removeSelection(Time::steady_tp t);
+
         // Make ws the active workspace of monitor mon without Hyprland's slide: focus the monitor
         // and warp the pointer to its centre if it is not focused; changeWorkspace (by name for a
         // workspace that does not exist yet: a workspace rule may then put it on another monitor,

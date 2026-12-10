@@ -64,6 +64,7 @@ OMASPACES_NS {
         uint64_t                  moves = 0, buttons = 0, axes = 0, hovers = 0, clicks = 0, focusFixes = 0;
         uint64_t                  kbLeaves = 0, ptrLeaves = 0, kbRestores = 0, ptrRefocuses = 0;
         bool                      leaveHeld = false; // the pointer's leave waits for buttons pressed before the open
+        UP<SEventLoopDoLaterLock> removeLater;       // Delete's removal, queued by its press
         UP<SEventLoopDoLaterLock> leaveLater;        // that leave, queued by their release
         uint64_t                  leavesHeld = 0;    // opens that held the leave back
 
