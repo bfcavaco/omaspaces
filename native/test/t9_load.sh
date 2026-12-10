@@ -299,7 +299,7 @@ run() {  # SCRIPT [VAR=value]...: native/SCRIPT in the case's fake world; sets R
     OMASPACES_PROC="$P" OMASPACES_HYPRLAND_BIN="$FIX/Hyprland" OMASPACES_VERSION_H="$FIX/version.h" \
     OMASPACES_HYPRCTL="$W/bin/fake-hyprctl" OMASPACES_NOTIFY="$W/bin/fake-notify" \
     OMASPACES_READELF="$W/bin/fake-readelf" OMASPACES_PKG_CONFIG="$W/bin/fake-pkg-config" \
-    OMASPACES_BUILD="$W/bin/fake-build" OMASPACES_SMOKE="$W/bin/fake-smoke" OMASPACES_SMOKE_STOP="$W/bin/fake-stop" OMASPACES_LOAD_WAIT=1 \
+    OMASPACES_BUILD="$W/bin/fake-build" OMASPACES_SMOKE="$W/bin/fake-smoke" OMASPACES_SMOKE_STOP="$W/bin/fake-stop" OMASPACES_LOAD_WAIT=1 OMASPACES_LOCK_WAIT=1 \
     FAKE_DIR="$F" FAKE_SIG="$FSIG" FAKE_ST="$ST" FAKE_PROC="$P" FAKE_HYPRLAND_BIN="$FIX/Hyprland" \
     FAKE_BID_RUN="$FBID" FAKE_BID_INST="$FBID" FAKE_SO="$SO1" \
     FAKE_PC_aquamarine=0.16.0 FAKE_PC_hyprutils=0.14.4 FAKE_PC_hyprgraphics=0.7.0 \
@@ -521,6 +521,19 @@ part_fake() {
 
   world gate-no-compositor
   printf '999999\nwayland-1\n' > "$C/run/hypr/$FSIG/hyprland.lock"
+  run load.sh
+  want_rc 1; want_note normal "o processo do Hyprland não foi encontrado"; want_calls build build 0; no_load
+  done_case
+
+  world gate-lock-late             # at login load.sh can run before Hyprland writes its lock
+  echo $ID1 > "$ST/smoke-ok"; rm "$C/run/hypr/$FSIG/hyprland.lock"
+  { sleep 1; printf '%s\nwayland-1\n' "$FPID" > "$C/run/hypr/$FSIG/hyprland.lock"; } &
+  run load.sh OMASPACES_LOCK_WAIT=10
+  want_rc 0; want_log "gates: waiting up to 10s"; want_calls hyprctl "plugin load $SO1" 1; want_no_notes
+  done_case
+
+  world gate-lock-never
+  rm "$C/run/hypr/$FSIG/hyprland.lock"
   run load.sh
   want_rc 1; want_note normal "o processo do Hyprland não foi encontrado"; want_calls build build 0; no_load
   done_case

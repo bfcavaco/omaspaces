@@ -31,7 +31,8 @@
 #   2. Kill switch: $ST/native-disabled exists -> nothing is loaded (also from a TTY:
 #      touch ~/.local/state/omaspaces/native-disabled). Checked again right before the load,
 #      so touching it while the build or the smoke test runs also stops this run.
-#   3. Staleness gates, with the compositor's pid from its hyprland.lock: /proc/<pid>/exe is
+#   3. Staleness gates, with the compositor's pid from its hyprland.lock (the autostart can run
+#      before Hyprland writes it, so it is waited for): /proc/<pid>/exe is
 #      $HYPRLAND_BIN and not "(deleted)"; no libaquamarine/libhypr* mapping is "(deleted)";
 #      the GNU build-id of the running exe equals the installed one; hyprctl's abiHash equals
 #      the one built from version.h; pkg-config and the mapped library file names carry the
@@ -67,6 +68,7 @@
 #   OMASPACES_SMOKE_STOP     stops the smoke instance after a timeout                    <here>/test/harness/stop.sh
 #   OMASPACES_SMOKE_TIMEOUT  seconds before the smoke test is stopped                    900
 #   OMASPACES_LOAD_WAIT      seconds to wait for the plugin to be listed after the load  3
+#   OMASPACES_LOCK_WAIT      seconds to wait for the compositor's lock file at login     15
 # The smoke command gets OMASPACES_SMOKE_INSTANCE=smoke-<pid of this script> (the harness
 # instance it must use) and HARNESS_INSTANCE of the same value for the stop command.
 # Exit status: 0 loaded, already loaded, or refused by a rule; 1 an error.
@@ -87,6 +89,7 @@ SMOKE="${OMASPACES_SMOKE:-$SRC/test/smoke.sh}"
 SMOKE_STOP="${OMASPACES_SMOKE_STOP:-$SRC/test/harness/stop.sh}"
 SMOKE_TIMEOUT="${OMASPACES_SMOKE_TIMEOUT:-900}"
 LOAD_WAIT="${OMASPACES_LOAD_WAIT:-3}"
+LOCK_WAIT="${OMASPACES_LOCK_WAIT:-15}"
 HIS="${OMASPACES_INSTANCE:-${HYPRLAND_INSTANCE_SIGNATURE:-}}"
 SMOKE_INSTANCE="smoke-$$"
 LOG="$ST/load.log"
@@ -114,8 +117,8 @@ on_err() {
 trap 'on_err $LINENO' ERR
 
 [[ $ST == /* ]] || { note normal "load.sh: a pasta de estado '$ST' não é absoluta; nada feito."; exit 1; }
-[[ $SMOKE_TIMEOUT =~ ^[1-9][0-9]*$ && $LOAD_WAIT =~ ^[0-9]+$ ]] \
-  || { note normal "load.sh: OMASPACES_SMOKE_TIMEOUT ou OMASPACES_LOAD_WAIT inválido; nada feito."; exit 1; }
+[[ $SMOKE_TIMEOUT =~ ^[1-9][0-9]*$ && $LOAD_WAIT =~ ^[0-9]+$ && $LOCK_WAIT =~ ^[0-9]+$ ]] \
+  || { note normal "load.sh: OMASPACES_SMOKE_TIMEOUT, OMASPACES_LOAD_WAIT ou OMASPACES_LOCK_WAIT inválido; nada feito."; exit 1; }
 for t in jq flock timeout awk sed grep stat date; do
   command -v "$t" > /dev/null || { note normal "load.sh: falta o programa $t; nada feito."; exit 1; }
 done
@@ -237,7 +240,12 @@ kill_switch
 
 # 3. Staleness gates.
 LOCK="${OMASPACES_HYPRLAND_LOCK:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr/$HIS/hyprland.lock}"
-pid=$(sed -n 1p "$LOCK" 2> /dev/null || true)
+for (( i = 0; i <= LOCK_WAIT * 10; i++ )); do
+  pid=$(sed -n 1p "$LOCK" 2> /dev/null || true)
+  if [[ $pid =~ ^[0-9]+$ && -d $PROC/$pid ]]; then break; fi
+  if (( i == 0 )); then echo "gates: waiting up to ${LOCK_WAIT}s for $LOCK"; fi
+  if (( i < LOCK_WAIT * 10 )); then sleep 0.1; fi
+done
 if [[ ! $pid =~ ^[0-9]+$ || ! -d $PROC/$pid ]]; then
   note normal "Não carregado: o processo do Hyprland não foi encontrado ($LOCK)."
   exit 1
