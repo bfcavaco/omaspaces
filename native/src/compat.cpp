@@ -33,6 +33,24 @@ OMASPACES_NS {
             return 1;
         }
 
+        // hl.plugin.omaspaces.follow() -> open: boolean. A workspace bind calls it after its
+        // switch: while the overview is open the focused monitor's active tile becomes the
+        // selection. A switch to the workspace already active changes nothing in Hyprland and
+        // has no event (followActive's gap c), so Ctrl+Alt+2 on 2 would leave the selection where
+        // the arrows put it. Function hooks are out (F2), so the bind tells us.
+        int luaFollow(lua_State* L) {
+            bool open = false;
+            guarded("lua follow", [&] {
+                if (!g || !openish())
+                    return;
+                open = true;
+                if (const auto mon = Desktop::focusState()->monitor(); mon && mon->m_activeWorkspace)
+                    followActive(mon->m_activeWorkspace);
+            });
+            lua_pushboolean(L, open ? 1 : 0);
+            return 1;
+        }
+
         struct SLuaMon { // plain data, gathered before any Lua call
             char     name[64]   = {};
             int64_t  active     = -1;
@@ -160,11 +178,14 @@ OMASPACES_NS {
         void registerCommands() {
             g->luaToggle = HyprlandAPI::addLuaFunction(g->handle, kLuaNs, "toggle", luaToggle);
             g->luaState  = HyprlandAPI::addLuaFunction(g->handle, kLuaNs, "state", luaState);
-            g->hooks.luaAdded += (g->luaToggle ? 1 : 0) + (g->luaState ? 1 : 0);
+            g->luaFollow = HyprlandAPI::addLuaFunction(g->handle, kLuaNs, "follow", luaFollow);
+            g->hooks.luaAdded += (g->luaToggle ? 1 : 0) + (g->luaState ? 1 : 0) + (g->luaFollow ? 1 : 0);
             if (!g->luaToggle)
                 throw std::runtime_error("addLuaFunction(omaspaces.toggle) failed");
             if (!g->luaState)
                 logErr("addLuaFunction(omaspaces.state) failed");
+            if (!g->luaFollow)
+                logErr("addLuaFunction(omaspaces.follow) failed");
             g->hyprctl = HyprlandAPI::registerHyprCtlCommand(g->handle, IPC::Socket1::SCommand{.name = "omaspaces", .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = onHyprctl});
             if (!g->hyprctl)
                 logErr("registerHyprCtlCommand(omaspaces) failed");
@@ -192,7 +213,9 @@ OMASPACES_NS {
                     ++g->hooks.luaRemoved;
                 if (g->luaState && HyprlandAPI::removeLuaFunction(g->handle, kLuaNs, "state"))
                     ++g->hooks.luaRemoved;
-                g->luaToggle = g->luaState = false;
+                if (g->luaFollow && HyprlandAPI::removeLuaFunction(g->handle, kLuaNs, "follow"))
+                    ++g->hooks.luaRemoved;
+                g->luaToggle = g->luaState = g->luaFollow = false;
             } catch (...) {}
         }
 

@@ -98,6 +98,24 @@ function omaspaces_remove(mon, id)
 end
 ```
 
+### Workspace keys while the mosaic is open
+
+A workspace bind that switches desktops while the mosaic is open moves the selection to the desktop
+shown. Switching to the desktop that is already shown changes nothing in Hyprland and sends no
+event, so the plugin cannot see it: call `hl.plugin.omaspaces.follow()` after the switch in your
+binds (it does nothing while the mosaic is closed):
+
+```lua
+local function go(id)
+  return function()
+    hl.dispatch(hl.dsp.focus({ workspace = tostring(id) }))
+    local omaspaces = hl.plugin and hl.plugin.omaspaces
+    if omaspaces and omaspaces.follow then pcall(omaspaces.follow) end
+  end
+end
+hl.bind("SUPER + 2", go(2))
+```
+
 ### Coming from the shell plugin
 
 Omaspaces used to be a QML plugin for the Omarchy shell (up to version 1.x, in the git history). It is

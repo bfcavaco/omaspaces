@@ -124,7 +124,7 @@ OMASPACES_NS {
         // compat
         SP<Event::CEventBus::CCustomEvent>        toggledEvent;
         SP<IPC::Socket1::SCommand>                hyprctl;
-        bool                                      luaToggle = false, luaState = false;
+        bool                                      luaToggle = false, luaState = false, luaFollow = false;
 
         // counters (dump, tests)
         uint64_t                                  toggles = 0, draws = 0, nestedPreBlurs = 0, culledTiles = 0;
