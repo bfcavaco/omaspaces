@@ -17,22 +17,26 @@
 //     held Shift+arrow repeats, each repeat ignored while the previous move settles (QML shift());
 //   - a tile can be picked up while the previous move settles (QML beginDrag stops the settle):
 //     the tiles still gliding keep their glides, the previously moved tile its scale's way back.
-// Across monitors: a tile dragged off its monitor onto another one's board goes in there, before
-// the own tile under the pointer (or the nearest) when left of its centre, else after it. The two
-// boards behave as one: the tiles after it on its own board close up, the far board's tiles from
-// that place step one place on (200 ms, the reorder's glide), and the far board draws the tile's
-// wallpaper under the pointer (dimmed where it is refused); a placeholder pushed past the
-// always-shown places is not drawn. After the commit every tile glides from where it was drawn
-// into its new place on both boards (a settle). Shift+Alt+Left/Right sends the selected
-// tile to the end of the neighbouring monitor's own tiles. The commit (runCross, a tracked doLater):
-// the JSON first, then, each step checked and undone in reverse if a later one fails: the near
-// monitor shows another of its own workspaces if it showed this one (a workspace moved away while
-// shown makes Hyprland create a stray one in its place), the workspace goes under a temporary id
-// and onto the far monitor (hidden, so the far view stays; its windows laid out there at once),
-// the near board's later tiles close up, the far board's open a place, and it takes that id.
-// Refused: a guest, a merged id on the way, a placeholder or a workspace with no windows (Hyprland
-// drops an empty one once hidden), a far board whose last own tile is in its 10th slot or whose
-// next id is taken. A drop of a refused move glides home.
+// Across monitors: every monitor's own tiles are one list, in the monitors' order (left to right,
+// then top to bottom), and a move across is a reorder of that list. A tile dragged onto another
+// monitor's board takes the place of the own tile under the pointer (or the nearest); every tile
+// between the two places steps one place towards where it came from, the first or last of a
+// board onto the neighbouring board, so each board keeps its number of tiles. While dragging the
+// tiles glide there (200 ms, the reorder's glide); one that changes boards slides off its board by
+// the edge towards the other monitor and onto the other from its facing edge (a ghost: the
+// workspace as its tile, on a board it is not on yet). The far board draws the dragged tile under
+// the pointer (dimmed where it is refused). After the commit every tile glides from where it was
+// drawn into its new place (a settle). Shift+Alt+Left/Right sends the selected tile to the first
+// own place of the monitor to the right, or the last of the one to the left. The commit (runCross,
+// a tracked doLater): the JSON first, then, each step checked and undone in reverse if a later one
+// fails: a monitor whose shown workspace changes boards shows another of its own first (a
+// workspace moved away while shown makes Hyprland create a stray one in its place), every
+// workspace that moves goes under a temporary id, the ones that change boards onto their new
+// monitor (hidden, so the views stay; their windows laid out there at once), then each takes the
+// id of its new place; a monitor whose shown workspace left shows the one now in its place.
+// Refused: a guest, a merged id on the way, a placeholder or a dragged workspace with no windows,
+// or a shown empty workspace that would change boards (Hyprland drops an empty one once hidden).
+// A drop of a refused move glides home.
 //
 // Not movable and never targets: guests (other blocks' workspaces shown on this board) and the ids
 // Omarchy recorded as merged ($XDG_STATE_HOME/omarchy/monitors/workspaces-merged, read-only, at
@@ -107,17 +111,32 @@ OMASPACES_NS {
         int                                    overTo = -1;
         bool                                   overOk = false;
         Vector2D                               grab;  // where in the tile it was picked up (0..1 of its size)
-        // The far board's glides, as one board with the near one: its tiles from the place it would
-        // go in step one place on (and back when the pointer leaves); kept until home.
-        MONITORID                              farMon = MONITOR_INVALID;
-        int                                    farN   = 0;
-        std::array<WsNum, kMaxTiles>           farIds{};
-        std::array<SAnim, kMaxTiles>           fdx, fdy;
+        // The other boards' glides (every monitor's own tiles are one list, in the monitors' order):
+        // per board index, as r.dx/r.dy on the move's own board; kept until home.
+        struct SCrossBoard {
+            MONITORID                    mon = MONITOR_INVALID;
+            int                          n   = 0;
+            std::array<WsNum, kMaxTiles> ids{};
+            std::array<SAnim, kMaxTiles> dx, dy;
+        };
+        std::vector<SCrossBoard>               boards;
+        // A tile drawn on a board it is not on: coming in from the edge towards the monitor it
+        // comes from (to place `at`), or, after the commit, leaving its old board by that edge.
+        struct SGhost {
+            MONITORID       mon = MONITOR_INVALID;
+            WsNum           id  = 0;
+            PHLWORKSPACEREF ws;
+            int             at = 0;
+            Vector2D        edge; // the offset beyond the edge it comes in from or leaves by
+            SAnim           dx, dy;
+            bool            leaving = false; // dropped once there
+        };
+        std::vector<SGhost>                    ghosts;
         bool                                   cross    = false;
         MONITORID                              crossMon = MONITOR_INVALID;
-        int                                    crossTo = -1, crossN = 0, crossEnd = 0;
-        std::array<WsNum, kMaxTiles>           crossIds{};
-        std::array<PHLWORKSPACEREF, kMaxTiles> crossRefs;
+        int                                    crossTo  = -1;
+        // The boards the move across was planned on (monitor, then each tile's id and workspace).
+        std::vector<std::pair<MONITORID, std::vector<std::pair<WsNum, PHLWORKSPACEREF>>>> crossSnap;
 
         // counters (dump, tests)
         uint64_t    drags = 0, drops = 0, cancels = 0, aborts = 0, commits = 0, failures = 0, shifts = 0, refused = 0, renames = 0, rollbacks = 0, crosses = 0;
@@ -150,8 +169,9 @@ OMASPACES_NS {
         // Shift+arrows: move the selected tile one place (dx) or one row (dy).
         void shift(int dx, int dy);
 
-        // Shift+Alt+Left/Right: move the selected tile to the end of the neighbouring monitor's
-        // own tiles (dir -1 left, 1 right, by the monitors' positions).
+        // Shift+Alt+Left/Right: move the selected tile across to the neighbouring monitor, as one
+        // list: to its first own place going right, its last going left (dir -1 left, 1 right,
+        // by the monitors' positions).
         void shiftMonitor(int dir);
 
         // Ends any move at once, without a commit (a queued one is dropped). Safe in any context:

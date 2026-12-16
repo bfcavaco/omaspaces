@@ -23,11 +23,12 @@ own workspaces, with each window in place and live.
   switches, <kbd>Esc</kbd> or <kbd>Alt</kbd>+<kbd>↑</kbd> closes.
 - **Reorder**: drag a tile onto another tile of the same monitor, or press <kbd>Shift</kbd>+arrows. The two
   workspaces swap their windows, so the workspace moves to that place.
-- **Move to another monitor**: drag a tile onto another monitor's tiles, as within one monitor: the tiles
-  there step aside where it goes in and the ones after it on its own monitor close up. Or press <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> to send the selected one to the end of the
-  monitor beside. The workspace and its windows move there; the tiles after it close up on its old monitor and
-  move up one on the new one. Refused when the other monitor already has a workspace in its 10th place, and for
-  a workspace with no windows.
+- **Move to another monitor**: the tiles of all your monitors behave as one row, left to right. Drag a tile
+  onto a tile of another monitor and it takes that place; the tiles in between step one place towards where
+  it came from, and the one at a monitor's edge slides over to the monitor beside, so every monitor keeps its
+  number of tiles. Or press <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> to send the selected
+  one to the first place of the monitor to the right, or the last of the one to the left. The workspaces and
+  their windows move with their tiles, and so do their wallpapers. Refused for a workspace with no windows.
 - **Remove**: <kbd>Delete</kbd> removes the selected workspace: its windows join the one before it and the
   later ones move back a place. It needs [a function in your Hyprland config](#removing-workspaces-with-delete).
 - **Per-workspace wallpapers**: if `~/.config/omarchy/workspace-backgrounds.json` gives a workspace its

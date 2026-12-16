@@ -708,7 +708,7 @@ Keys are taken with a handler on `g_pSeatManager->m_keyboardEventHandlers` (`Sea
 | Return, KP_Enter, space | Commit the selection |
 | Shift+arrows | Move the selected tile one place (Left, Right) or one row (Up, Down) within its block, and commit (M3a, §9.6) |
 | Delete | Remove (M3b): calls the Lua global `omaspaces_remove(monitor_id, workspace_id)`, see T15 |
-| Shift+Alt+Left/Right | Move the selected tile to the end of the neighbouring monitor's own tiles (reorder.hpp, "Across monitors"; T17) |
+| Shift+Alt+Left/Right | Move the selected tile across to the neighbouring monitor, every monitor's own tiles as one list: the first place to the right, the last to the left (reorder.hpp, "Across monitors"; T17) |
 | First arrow after the pointer hid the selection | Only shows the selection again |
 | Any other key | Swallowed without action |
 
