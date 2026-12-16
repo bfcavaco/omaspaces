@@ -728,13 +728,10 @@ OMASPACES_NS {
             P.i              = r.from;
             P.j              = j;
             const SBoard& bB = P.boards[static_cast<size_t>(P.dst)];
-            const auto    wsX = r.from >= 0 && r.from < kMaxTiles ? r.refs[r.from].lock() : nullptr;
+            // An empty place (a placeholder, or a shown workspace with no window) moves as one too,
+            // as on its own board: the tiles between step one place and it ends where it is dropped.
             if (r.from < 0 || r.from >= r.blockEnd)
                 P.why = "guest";
-            else if (!wsX)
-                P.why = "placeholder"; // nothing there to move
-            else if (wsX->getWindowCount() == 0)
-                P.why = "empty"; // Hyprland drops an empty workspace once it is not shown: nothing would arrive
             else if (bB.blockEnd <= 0 || j < 0 || j >= bB.blockEnd)
                 P.why = "no_place";
             if (P.why)

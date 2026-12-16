@@ -28,7 +28,7 @@ own workspaces, with each window in place and live.
   it came from, and the one at a monitor's edge slides over to the monitor beside, so every monitor keeps its
   number of tiles. Or press <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> to send the selected
   one to the first place of the monitor to the right, or the last of the one to the left. The workspaces and
-  their windows move with their tiles, and so do their wallpapers. Refused for a workspace with no windows.
+  their windows move with their tiles, and so do their wallpapers. An empty desktop moves too, as an empty place.
 - **Remove**: <kbd>Delete</kbd> removes the selected workspace: its windows join the one before it and the
   later ones move back a place. It needs [a function in your Hyprland config](#removing-workspaces-with-delete).
 - **Per-workspace wallpapers**: if `~/.config/omarchy/workspace-backgrounds.json` gives a workspace its

@@ -22,11 +22,15 @@
 #                NESTED-1's 15, d 22 -> 21, b 14 -> 13; the views 13 (b) and 21 (d)
 #   drag-over    mid-drag over NESTED-2: the dump says over=NESTED-2 over_to=1 over_ok=1, and one
 #                ghost (a, sliding onto NESTED-1)
-#   empty        a dragged workspace with no window is refused (Hyprland drops it once hidden)
+#   empty        the shown 11 with no window moved right, as an empty place: it ends in NESTED-2's
+#                first place 21, NESTED-1's tiles step one place (b 13 -> 12, a 15 -> 14) and
+#                NESTED-2's 21 (d) comes over to 15; the empty 11 stays shown on NESTED-1
 #   rollback     13 (b) to NESTED-2 with the 2nd rename failing (debug_reorder_fail_step): every
 #                step undone, the JSON and both views as before, OPEN
-#   through      NESTED-1's 13 (b) dragged onto NESTED-3's 31: through NESTED-2, one tile over each
-#                edge (d 21 -> 15, c 22 -> 21), b 31@NESTED-3; the views 21 and 31
+#   through      NESTED-1's 12 (b) dragged onto NESTED-3's 31: through NESTED-2, one tile over each
+#                edge (c 22 -> 21), b 31@NESTED-3, a 14 -> 13, d 15 -> 14; the view 31
+#   hole         NESTED-2's 22, an empty place, dragged onto NESTED-1's 13 (a): no grey ghost, the
+#                tiles between step one place (a 13 -> 14, d 14 -> 15, c 21 -> 22)
 #   edge         Shift+Alt+Left on NESTED-1 (no monitor to its left): nothing
 #   health       no crash, clean
 #   usage: t17_cross.sh PLUGIN.so [--quick|--full]   (both run the same checks)
@@ -128,12 +132,13 @@ p=$(places); a1=$(acc_active_ws NESTED-1); a2=$(acc_active_ws NESTED-2); st=$(ac
 acc_check drag "$([[ $p == "a=15@NESTED-1 b=13@NESTED-1 c=22@NESTED-2 d=21@NESTED-2" && $a1 == 13 && $a2 == 21 && $st == OPEN ]]; echo $?)" \
   "windows $p (c 22, a 21 -> 15 on NESTED-1, d 22 -> 21, b 14 -> 13); shown $a1 $a2 (13: b, the nearest that stayed; 21: d, now in a's place); $st; $(rfield last); $(wsids)"
 
-# ---- empty: the shown 11 has no window: refused -----------------------------------------------------
+# ---- empty: the shown 11 has no window: it moves as an empty place ----------------------------------
 base; open_ov
-before=$(places); ref0=$(rfield refused)
+cr0=$(rfield crosses)
 keys Home shift+alt+Right
-p=$(places); ref1=$(rfield refused); w=$(wsids)
-acc_check empty "$([[ $p == "$before" && $ref1 -gt $ref0 && $w == *"11@NESTED-1"* ]]; echo $?)" "an empty 11: windows $p (unchanged); refused $ref0 -> $ref1; $w"
+p=$(places); cr1=$(rfield crosses); w=$(wsids); a1=$(acc_active_ws NESTED-1)
+acc_check empty "$([[ $p == "a=14@NESTED-1 b=12@NESTED-1 c=22@NESTED-2 d=15@NESTED-1" && $cr1 -gt $cr0 && $a1 == 11 && $w == *"11@NESTED-1"* ]]; echo $?)" \
+  "an empty 11 to NESTED-2's first place: windows $p (a=14 b=12 c=22 d=15@NESTED-1); crosses $cr0 -> $cr1; NESTED-1 shows $a1 (11); $w"
 
 # ---- rollback: the 2nd rename fails (debug_reorder_fail_step): everything as it was -----------------
 base; open_ov
@@ -147,9 +152,9 @@ p=$(places); ja=$(md5sum < "$JSON"); f1=$(rfield failures); a1=$(acc_active_ws N
 acc_check rollback "$([[ $p == "$before" && $ja == "$jb" && $f1 -gt $f0 && $a1 == 11 && $a2 == 21 && $(acc_state) == OPEN ]]; echo $?)" \
   "13 (b, hovered) to NESTED-2 with its 2nd rename failing: windows $p (unchanged: $before); JSON $([[ $ja == "$jb" ]] && echo unchanged || echo CHANGED); failures $f0 -> $f1; shown $a1 $a2 (11 21); $(wsids)"
 
-# ---- through: NESTED-1's 13 (b) dragged onto NESTED-3's 31 ------------------------------------------
+# ---- through: NESTED-1's 12 (b) dragged onto NESTED-3's 31 ------------------------------------------
 base; open_ov
-read -r fx fy <<< "$(acc_tile_center NESTED-1 13)"
+read -r fx fy <<< "$(acc_tile_center NESTED-1 12)"
 read -r tx ty <<< "$(acc_tile_center NESTED-3 31)"
 args=(abs "$fx" "$fy" "$LW" "$LH" sleep 200 down sleep 60)
 for i in $(seq 30); do args+=(rel $(( (tx - fx) * i / 30 - (tx - fx) * (i - 1) / 30 )) $(( (ty - fy) * i / 30 - (ty - fy) * (i - 1) / 30 )) sleep 30); done
@@ -157,8 +162,24 @@ args+=(sleep 700 up sleep 60)
 ptr "${args[@]}" > /dev/null 2>&1
 sleep 0.8
 p=$(places); a1=$(acc_active_ws NESTED-1); a2=$(acc_active_ws NESTED-2); a3=$(acc_active_ws NESTED-3); st=$(acc_state)
-acc_check through "$([[ $p == "a=14@NESTED-1 b=31@NESTED-3 c=21@NESTED-2 d=15@NESTED-1" && $a2 == 21 && $a3 == 31 && $st == OPEN ]]; echo $?)" \
-  "windows $p (b 31 on NESTED-3, d 21 -> 15, c 22 -> 21, a 15 -> 14); shown $a1 $a2 $a3 (- 21 31); $st; $(rfield last); $(wsids)"
+acc_check through "$([[ $p == "a=13@NESTED-1 b=31@NESTED-3 c=21@NESTED-2 d=14@NESTED-1" && $a3 == 31 && $st == OPEN ]]; echo $?)" \
+  "windows $p (b 31 on NESTED-3, c 22 -> 21, a 14 -> 13, d 15 -> 14); shown $a1 $a2 $a3 (- - 31); $st; $(rfield last); $(wsids)"
+
+# ---- hole: NESTED-2's 22, an empty place, dragged onto NESTED-1's 13 (a) ------------------------------
+base; open_ov
+read -r fx fy <<< "$(acc_tile_center NESTED-2 22)"
+read -r tx ty <<< "$(acc_tile_center NESTED-1 13)"
+args=(abs "$fx" "$fy" "$LW" "$LH" sleep 200 down sleep 60)
+for i in $(seq 20); do args+=(rel $(( (tx - fx) * i / 20 - (tx - fx) * (i - 1) / 20 )) $(( (ty - fy) * i / 20 - (ty - fy) * (i - 1) / 20 )) sleep 30); done
+args+=(sleep 700 up sleep 60)
+ptr "${args[@]}" > /dev/null 2>&1 &
+pid=$!
+sleep 1.4
+ok=$(rfield over_ok); gh=$(rfield ghosts)
+wait "$pid"; sleep 0.8
+p=$(places)
+acc_check hole "$([[ $ok == 1 && $gh -ge 1 && $p == "a=14@NESTED-1 b=31@NESTED-3 c=22@NESTED-2 d=15@NESTED-1" ]]; echo $?)" \
+  "mid-drag over_ok $ok ghosts $gh (1, >=1); windows $p; $(rfield last); $(wsids)"
 
 # ---- edge -----------------------------------------------------------------------------------------
 base; open_ov
