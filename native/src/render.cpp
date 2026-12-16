@@ -426,8 +426,6 @@ OMASPACES_NS {
                 addLayers(c, mon, 1, f.now);
                 hideNoShare(c, mon, before, nullptr, Vector2D{}, s, 1.F, true);
             });
-            if (p.insertBar) // a tile dragged in from another monitor goes in here (reorder.cpp); in a gap, under the dragged copy
-                addRect(ctx, mon, *p.insertBar, g->assets.theme().green, static_cast<float>(p.insertBar->w / 2));
             for (const STilePlan& tp : p.order)
                 drawTile(ctx, mon, tp, f, dec);
             for (const int i : dec.warm)

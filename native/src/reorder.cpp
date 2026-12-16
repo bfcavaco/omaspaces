@@ -453,6 +453,9 @@ OMASPACES_NS {
             for (int k = 0; k < r.n; ++k)
                 if (!r.dx[k].done(t) || !r.dy[k].done(t))
                     return false;
+            for (int k = 0; k < r.farN; ++k)
+                if (!r.fdx[k].done(t) || !r.fdy[k].done(t))
+                    return false;
             return true;
         }
 
@@ -493,6 +496,12 @@ OMASPACES_NS {
             r.over     = MONITOR_INVALID;
             r.overTo   = -1;
             r.overOk   = false;
+            r.farMon   = MONITOR_INVALID;
+            r.farN     = 0;
+            for (int k = 0; k < kMaxTiles; ++k) {
+                r.fdx[k] = SAnim::constant(0);
+                r.fdy[k] = SAnim::constant(0);
+            }
             r.cross    = false;
             r.crossMon = MONITOR_INVALID;
             r.crossTo  = -1;
@@ -736,6 +745,45 @@ OMASPACES_NS {
             }
         }
 
+        // The glides of a tile over another monitor's board, as on one board: the near board's tiles
+        // after it close up (to place k - 1), the far board's from place j on step one on (k + 1),
+        // when the move is allowed; otherwise, and for the far board when farBoard is null, home.
+        void retargetCross(SReorder& r, const PHLMONITOR& near, const PHLMONITOR& far, const SBoard* farBoard, int j, bool ok, Time::steady_tp t) {
+            const SLayout LA = layoutOf(near, r.n);
+            for (int k = 0; k < r.n; ++k) {
+                if (k == r.moving)
+                    continue;
+                const Vector2D d = ok && k > r.from && k < r.blockEnd ? gridPos(LA, k - 1) - gridPos(LA, k) : Vector2D{};
+                if (r.dx[k].to != static_cast<float>(d.x) || r.dy[k].to != static_cast<float>(d.y)) {
+                    r.dx[k].retarget(static_cast<float>(d.x), t, dur(kShiftMs), ECurve::BEZIER, &r.glide);
+                    r.dy[k].retarget(static_cast<float>(d.y), t, dur(kShiftMs), ECurve::BEZIER, &r.glide);
+                }
+            }
+            if (!far)
+                return;
+            if (r.farMon != far->m_id) { // another far board: the last one's tiles go home at once
+                r.farMon = far->m_id;
+                for (int k = 0; k < kMaxTiles; ++k) {
+                    r.fdx[k] = SAnim::constant(0);
+                    r.fdy[k] = SAnim::constant(0);
+                }
+            }
+            if (farBoard) {
+                r.farN = farBoard->n;
+                for (int k = 0; k < kMaxTiles; ++k)
+                    r.farIds[k] = k < farBoard->n ? farBoard->tiles[k].id : 0;
+            }
+            const SLayout LB = layoutOf(far, r.farN);
+            for (int k = 0; k < r.farN; ++k) {
+                const bool     on = farBoard && ok && k >= j && k < farBoard->blockEnd;
+                const Vector2D d  = on ? gridPos(LB, k + 1) - gridPos(LB, k) : Vector2D{};
+                if (r.fdx[k].to != static_cast<float>(d.x) || r.fdy[k].to != static_cast<float>(d.y)) {
+                    r.fdx[k].retarget(static_cast<float>(d.x), t, dur(kShiftMs), ECurve::BEZIER, &r.glide);
+                    r.fdy[k].retarget(static_cast<float>(d.y), t, dur(kShiftMs), ECurve::BEZIER, &r.glide);
+                }
+            }
+        }
+
         void crossFailed(const std::string& why) {
             auto& r = R();
             ++r.failures;
@@ -781,6 +829,19 @@ OMASPACES_NS {
             all = pairsA;
             all.insert(all.end(), pairsB.begin(), pairsB.end());
             all.emplace_back(X, newX);
+
+            // Where every tile is drawn now (grid place plus glide), for the glides after the commit.
+            const auto                    tNow = Time::steadyNow();
+            const SLayout                 LAo = layoutOf(monA, r.n), LBo = layoutOf(monB, bB.n);
+            std::array<Vector2D, kMaxTiles> offA{}, offB{};
+            const bool                    farSame = r.farMon == monB->m_id && r.farN == bB.n;
+            for (int k = 0; k < kMaxTiles; ++k) {
+                offA[k] = {r.dx[k].value(tNow), r.dy[k].value(tNow)};
+                offB[k] = farSame ? Vector2D{r.fdx[k].value(tNow), r.fdy[k].value(tNow)} : Vector2D{};
+            }
+            const bool     byKey = r.byKey;
+            const float    zDrop = r.lift.value(tNow);
+            const Vector2D dropAt = r.pointer - monB->m_position - Vector2D{r.grab.x * LBo.tileW * zDrop, r.grab.y * LBo.tileH * zDrop};
 
             // 1. The wallpapers: X's entry goes with it, labelled with the far monitor.
             const std::string path = backgroundsPath();
@@ -961,6 +1022,44 @@ OMASPACES_NS {
                  monB->m_id, j, newX, all.size(), steps, wrote ? 1 : 0, activeABefore ? static_cast<int64_t>(*activeABefore) : -1, activeA ? static_cast<int64_t>(*activeA) : -1,
                  activeBBefore ? static_cast<int64_t>(*activeBBefore) : -1, activeB ? static_cast<int64_t>(*activeB) : -1, coverMs, msBetween(t0, Time::steadyNow()) * 1000.F);
             end("cross");
+            // 6. The tiles glide from where they were drawn into their new places, on both boards
+            //    (a settle, as after a reorder's commit): the near board's later tiles close up, the
+            //    far board's open the place, and a dropped tile glides in from where it was let go.
+            {
+                SBoard nA, nB;
+                buildBoard(monA, nA);
+                buildBoard(monB, nB);
+                const SLayout LAn = layoutOf(monA, nA.n), LBn = layoutOf(monB, nB.n);
+                const auto    glideFrom = [&](SAnim& ax, SAnim& ay, const Vector2D& from) {
+                    ax = SAnim{.from = static_cast<float>(from.x), .to = 0, .durMs = dur(kShiftMs), .start = tNow, .kind = ECurve::BEZIER, .bez = &r.glide};
+                    ay = SAnim{.from = static_cast<float>(from.y), .to = 0, .durMs = dur(kShiftMs), .start = tNow, .kind = ECurve::BEZIER, .bez = &r.glide};
+                };
+                snapshot(r, nA);
+                for (int k = 0; k < nA.blockEnd && k < kMaxTiles; ++k) {
+                    const int old = k >= i ? k + 1 : k;
+                    if (old < eA)
+                        glideFrom(r.dx[k], r.dy[k], offA[old] + gridPos(LAo, old) - gridPos(LAn, k));
+                }
+                r.farMon = monB->m_id;
+                r.farN   = nB.n;
+                for (int k = 0; k < kMaxTiles; ++k)
+                    r.farIds[k] = k < nB.n ? nB.tiles[k].id : 0;
+                for (int k = 0; k < nB.blockEnd && k < kMaxTiles; ++k) {
+                    if (k == j) {
+                        if (!byKey)
+                            glideFrom(r.fdx[k], r.fdy[k], dropAt - gridPos(LBn, k));
+                        continue;
+                    }
+                    const int old = k > j ? k - 1 : k;
+                    if (old < eB)
+                        glideFrom(r.fdx[k], r.fdy[k], offB[old] + gridPos(LBo, old) - gridPos(LBn, k));
+                }
+                r.mon       = monA->m_id;
+                r.phase     = EPhase::SETTLE;
+                r.committed = true;
+                r.byKey     = true; // no lift: every tile at its own zoom
+                r.from = r.to = r.moving = -1;
+            }
             // The moved tile is the selection, on its new board.
             select(SSelection{.monitor = monB->m_id, .workspace = newX, .lastIndex = j, .shown = true}, Time::steadyNow());
             reconcileZoom(Time::steadyNow());
@@ -1296,18 +1395,19 @@ OMASPACES_NS {
                     r.over   = far->m_id;
                     r.overTo = j;
                     r.overOk = ok;
-                    if (r.to != r.from) {
-                        r.to = r.from;
-                        retargetGlides(r, layoutOf(mon, r.n), Time::steadyNow());
-                    }
+                    r.to     = r.from; // no place on its own board
+                    retargetCross(r, mon, far, &fb, j, ok, Time::steadyNow());
                 }
                 damageAll();
                 return true;
             }
             if (r.over != MONITOR_INVALID) {
+                // Back over its own board: the far tiles glide home, its own as for a reorder.
                 r.over   = MONITOR_INVALID;
                 r.overTo = -1;
                 r.overOk = false;
+                retargetCross(r, mon, monitorById(r.farMon), nullptr, -1, false, Time::steadyNow());
+                retargetGlides(r, layoutOf(mon, r.n), Time::steadyNow());
                 damageAll();
             }
             // The target: the tile whose grid place is under the pointer (QML tileAt: the grid,
@@ -1354,7 +1454,10 @@ OMASPACES_NS {
                 r.overOk       = false;
                 r.to           = r.from;
                 settleDragged(r, layoutOf(mon, r.n), Time::steadyNow());
-                retargetGlides(r, layoutOf(mon, r.n), Time::steadyNow());
+                if (!ok) { // refused: everything home
+                    retargetCross(r, mon, far, nullptr, -1, false, Time::steadyNow());
+                    retargetGlides(r, layoutOf(mon, r.n), Time::steadyNow());
+                }
                 setCursor("grab");
                 tlog("reorder", "drop mon={} from={} to_mon={} to={} ok={} why={}", r.mon, r.from, far->m_id, j, ok ? 1 : 0, why ? why : "-");
                 if (ok) {
@@ -1526,32 +1629,42 @@ OMASPACES_NS {
             if (!g)
                 return;
             auto& r = R();
-            if (r.phase == EPhase::DRAG && r.over == mon->m_id && mon->m_id != r.mon && g->state == EState::OPEN) {
-                // The far monitor: a bar where the tile would go in, and the tile (its wallpaper)
-                // under the pointer, dimmed where it cannot go.
-                auto&         p = f.plan;
-                const SLayout L = p.layout;
-                const auto&   b = f.board;
-                if (r.overOk && b.blockEnd > 0 && L.tileW > 0) {
-                    const int  j = std::clamp(r.overTo, 0, b.blockEnd);
-                    const CBox t = tileBox(L, j < b.blockEnd ? j : j - 1);
-                    const double w = std::max(3.0, L.gap * 0.3);
-                    const double x = j < b.blockEnd ? t.x - L.gap / 2 : t.x + t.w + L.gap / 2;
-                    p.insertBar    = CBox{x - w / 2, t.y, w, t.h};
+            if (r.phase != EPhase::IDLE && r.farMon == mon->m_id && mon->m_id != r.mon && (g->state == EState::OPEN || g->state == EState::CLOSING)) {
+                // The far monitor, as one board with the near one: its tiles from the place the
+                // dragged tile would go in step one place on (gliding home when it leaves), and the
+                // tile itself (its wallpaper) under the pointer, dimmed where it cannot go.
+                auto&       p    = f.plan;
+                const auto& b    = f.board;
+                bool        same = b.n == r.farN;
+                for (int k = 0; k < b.n && same; ++k)
+                    same = b.tiles[k].id == r.farIds[k];
+                if (same)
+                    for (STilePlan& tp : p.order)
+                        if (tp.index >= 0 && tp.index < r.farN) {
+                            tp.box.x += r.fdx[tp.index].value(t);
+                            tp.box.y += r.fdy[tp.index].value(t);
+                        }
+                // A placeholder pushed past the board's always-shown places is not on it after the
+                // move (an empty place beyond them is no tile): not drawn while it would be pushed.
+                if (same && r.phase == EPhase::DRAG && r.over == mon->m_id && r.overOk && b.blockEnd > 0 && r.overTo < b.blockEnd) {
+                    const int last = b.blockEnd - 1;
+                    if (!b.tiles[last].ws.lock() && slotOf(b.tiles[last].id) + 1 > kBaseTiles)
+                        std::erase_if(p.order, [&](const STilePlan& tp) { return tp.index == last; });
                 }
-                if (L.tileW > 0 && r.from >= 0 && r.from < r.n) {
+                const SLayout L = p.layout;
+                if (r.phase == EPhase::DRAG && r.over == mon->m_id && g->state == EState::OPEN && L.tileW > 0 && r.from >= 0 && r.from < r.n) {
                     STilePlan gh;
-                    gh.id         = r.ids[r.from];
-                    gh.index      = -1;
-                    const float z = r.lift.value(t);
-                    const double w = L.tileW * z, h = L.tileH * z;
+                    gh.id                = r.ids[r.from];
+                    gh.index             = -1;
+                    const float    z     = r.lift.value(t);
+                    const double   w     = L.tileW * z, h = L.tileH * z;
                     const Vector2D local = r.pointer - mon->m_position;
-                    gh.box        = CBox{local.x - r.grab.x * w, local.y - r.grab.y * h, w, h};
-                    gh.radius     = p.R * z;
-                    gh.shadowA    = 0.45F;
-                    gh.wallA      = 0.9F;
-                    gh.grey       = r.overOk ? 0.F : 1.F;
-                    gh.z          = z;
+                    gh.box               = CBox{local.x - r.grab.x * w, local.y - r.grab.y * h, w, h};
+                    gh.radius            = p.R * z;
+                    gh.shadowA           = 0.45F;
+                    gh.wallA             = 0.9F;
+                    gh.grey              = r.overOk ? 0.F : 1.F;
+                    gh.z                 = z;
                     p.order.push_back(gh);
                 }
                 return;

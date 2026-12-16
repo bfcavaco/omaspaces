@@ -18,9 +18,12 @@
 //   - a tile can be picked up while the previous move settles (QML beginDrag stops the settle):
 //     the tiles still gliding keep their glides, the previously moved tile its scale's way back.
 // Across monitors: a tile dragged off its monitor onto another one's board goes in there, before
-// the own tile under the pointer (or the nearest) when left of its centre, else after it; that
-// board draws a green bar at the place and the tile's wallpaper under the pointer (dimmed where it
-// is refused), and the tiles of its own board glide home. Shift+Alt+Left/Right sends the selected
+// the own tile under the pointer (or the nearest) when left of its centre, else after it. The two
+// boards behave as one: the tiles after it on its own board close up, the far board's tiles from
+// that place step one place on (200 ms, the reorder's glide), and the far board draws the tile's
+// wallpaper under the pointer (dimmed where it is refused); a placeholder pushed past the
+// always-shown places is not drawn. After the commit every tile glides from where it was drawn
+// into its new place on both boards (a settle). Shift+Alt+Left/Right sends the selected
 // tile to the end of the neighbouring monitor's own tiles. The commit (runCross, a tracked doLater):
 // the JSON first, then, each step checked and undone in reverse if a later one fails: the near
 // monitor shows another of its own workspaces if it showed this one (a workspace moved away while
@@ -104,6 +107,12 @@ OMASPACES_NS {
         int                                    overTo = -1;
         bool                                   overOk = false;
         Vector2D                               grab;  // where in the tile it was picked up (0..1 of its size)
+        // The far board's glides, as one board with the near one: its tiles from the place it would
+        // go in step one place on (and back when the pointer leaves); kept until home.
+        MONITORID                              farMon = MONITOR_INVALID;
+        int                                    farN   = 0;
+        std::array<WsNum, kMaxTiles>           farIds{};
+        std::array<SAnim, kMaxTiles>           fdx, fdy;
         bool                                   cross    = false;
         MONITORID                              crossMon = MONITOR_INVALID;
         int                                    crossTo = -1, crossN = 0, crossEnd = 0;

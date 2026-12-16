@@ -219,7 +219,6 @@ OMASPACES_NS {
     void planFrame(const PHLMONITOR& mon, SMonFrame& f, Time::steady_tp t) {
         auto& p        = f.plan;
         p.order.clear();
-        p.insertBar.reset();
         p.empty        = true;
         p.scrimCovered = false;
         p.culled       = 0;

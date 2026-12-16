@@ -51,7 +51,6 @@ OMASPACES_NS {
         float                  e = 1, R = 0;
         SLayout                layout;
         std::vector<STilePlan> order; // plain tiles by index, then the zoomed selection, then the big tile (QML's z)
-        std::optional<CBox>    insertBar; // a tile dragged from another monitor: where it would go in (reorder.cpp)
     };
 
     inline constexpr double kShadowPad    = 48; // blur radius of the tile shadow (Service.qml)
