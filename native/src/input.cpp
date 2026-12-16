@@ -41,6 +41,7 @@ OMASPACES_NS {
             MOVE,
             SHIFT, // reorder: the selected tile one place (dx) or one row (dy), M3a
             REMOVE, // Delete: the selected workspace, M3b
+            SHIFT_MON, // Shift+Alt+Left/Right: the selected tile to the neighbouring monitor
         };
 
         struct SKeyAction {
@@ -72,6 +73,7 @@ OMASPACES_NS {
                 case EKey::MOVE: return moveName(a.move);
                 case EKey::SHIFT: return a.dy < 0 ? "shift_up" : a.dy > 0 ? "shift_down" : a.dx < 0 ? "shift_left" : "shift_right";
                 case EKey::REMOVE: return "remove";
+                case EKey::SHIFT_MON: return a.dx < 0 ? "shift_monitor_left" : "shift_monitor_right";
             }
             return "?";
         }
@@ -101,6 +103,8 @@ OMASPACES_NS {
                 case XKB_KEY_Right:
                 case XKB_KEY_KP_Right: {
                     const bool right = sym == XKB_KEY_Right || sym == XKB_KEY_KP_Right;
+                    if (alt && shift) // the selected tile to the neighbouring monitor (never repeats)
+                        return {.what = EKey::SHIFT_MON, .dx = static_cast<int8_t>(right ? 1 : -1)};
                     if (alt)
                         return {.what = EKey::MOVE, .move = right ? EMove::MON_RIGHT : EMove::MON_LEFT, .repeats = true};
                     if (shift)
@@ -273,6 +277,10 @@ OMASPACES_NS {
                 case EKey::REMOVE:
                     ++in.keysActed;
                     actions::removeSelection(keyAnchor(Time::steadyNow()));
+                    return;
+                case EKey::SHIFT_MON:
+                    ++in.keysActed;
+                    reorder::shiftMonitor(a.dx);
                     return;
                 case EKey::SHIFT:
                     ++in.keysActed;

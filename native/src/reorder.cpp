@@ -4,6 +4,9 @@
 #include "actions.hpp"
 
 #include <fcntl.h>
+#include <functional>
+
+#include <hyprland/src/layout/space/Space.hpp>
 #include <unistd.h>
 
 OMASPACES_NS {
@@ -269,7 +272,34 @@ OMASPACES_NS {
         // "desktop" updated; the entries of the ids that move and have no entry to take over go.
         // Unknown fields, other top-level members and the layout stay; the entries are written in
         // ascending id order, as QML's JSON.stringify does. nullopt: nothing changes; err: malformed.
-        std::optional<std::string> remapBackgroundsJson(std::string_view text, const std::vector<std::pair<WsNum, WsNum>>& pairs, std::string& err) {
+        // An entry's text with member key set to the JSON value val, if it has that member.
+        std::string withMember(std::string_view v, std::string_view key, const std::string& val) {
+            std::vector<SMember> m;
+            size_t               end = 0;
+            if (v.empty() || v[0] != '{' || !members(v, 0, m, end, 1))
+                return std::string{v};
+            for (const auto& e : m)
+                if (e.key == key)
+                    return std::string{v.substr(0, e.valStart)} + val + std::string{v.substr(e.valEnd)};
+            return std::string{v};
+        }
+
+        std::string jsonString(std::string_view s) {
+            std::string out = "\"";
+            for (const char c : s) {
+                if (c == '"' || c == '\\')
+                    out += '\\';
+                if (static_cast<unsigned char>(c) >= 0x20)
+                    out += c;
+            }
+            return out + "\"";
+        }
+
+        // A move across monitors is not a permutation of its ids: an entry under an id that only
+        // receives (the far monitor's new last id) and moves nowhere goes, so no id is written
+        // twice. labels: the "monitor" member of an entry under its new id (the far monitor's).
+        std::optional<std::string> remapBackgroundsJson(std::string_view text, const std::vector<std::pair<WsNum, WsNum>>& pairs, std::string& err,
+                                                        const std::map<WsNum, std::string>& labels = {}) {
             const size_t         i0 = skipWs(text, 0);
             std::vector<SMember> top;
             size_t               topEnd = 0;
@@ -307,12 +337,19 @@ OMASPACES_NS {
                 const auto  id  = idOfKey(e.key);
                 const auto  dst = id ? mapped(*id) : std::nullopt;
                 if (!dst) {
+                    if (id && std::ranges::any_of(pairs, [&](const auto& p) { return p.second == *id; })) {
+                        changed = true; // taken over by the entry that moves here
+                        continue;
+                    }
                     out.push_back({id, std::string{text.substr(e.keyStart, e.valEnd - e.keyStart)}, k});
                     continue;
                 }
                 changed                    = true;
                 const std::string_view gap = text.substr(e.keyStart, e.valStart - e.keyStart).substr(e.key.size() + 2); // ": "
-                out.push_back({*dst, std::format("\"{}\"", *dst) + std::string{gap} + withDesktop(text.substr(e.valStart, e.valEnd - e.valStart), slotOf(*dst)), k});
+                std::string            val = withDesktop(text.substr(e.valStart, e.valEnd - e.valStart), slotOf(*dst));
+                if (const auto it = labels.find(*dst); it != labels.end())
+                    val = withMember(val, "monitor", jsonString(it->second));
+                out.push_back({*dst, std::format("\"{}\"", *dst) + std::string{gap} + val, k});
             }
             if (!changed)
                 return std::nullopt;
@@ -451,6 +488,17 @@ OMASPACES_NS {
             r.lift       = SAnim::constant(1);
             r.prevMoving = -1;
             r.prevScale  = SAnim::constant(0);
+            if (r.over != MONITOR_INVALID)
+                damageAll(); // the far monitor's bar and dragged copy go
+            r.over     = MONITOR_INVALID;
+            r.overTo   = -1;
+            r.overOk   = false;
+            r.cross    = false;
+            r.crossMon = MONITOR_INVALID;
+            r.crossTo  = -1;
+            r.crossN = r.crossEnd = 0;
+            for (auto& ref : r.crossRefs)
+                ref.reset();
             tlog("reorder", "end why={}", why ? why : "?");
         }
 
@@ -569,12 +617,366 @@ OMASPACES_NS {
                 s.lastIndex = slotFor(s.lastIndex, r.from, r.to);
         }
 
+        // ------------------------------------------------------------ across monitors
+
+        bool usableMon(const PHLMONITOR& m) {
+            return m && m->m_enabled && !m->m_isUnsafeFallback && !m->isMirror();
+        }
+
+        PHLMONITOR monitorAt(const Vector2D& global) {
+            for (const auto& m : State::monitorState()->monitors())
+                if (usableMon(m) && CBox{m->m_position, m->m_size}.containsPoint(global))
+                    return m;
+            return nullptr;
+        }
+
+        std::optional<WsNum> activeId(const PHLMONITOR& m) {
+            if (m && m->m_activeWorkspace)
+                if (const auto id = m->m_activeWorkspace->numberedID(); id && *id > 0)
+                    return static_cast<WsNum>(*id);
+            return std::nullopt;
+        }
+
+        // Where a tile dropped at global goes in on board b of mon: before the own tile under the
+        // pointer (or the nearest one) when left of its centre, else after it.
+        int insertionIndex(const PHLMONITOR& mon, const SBoard& b, const Vector2D& global) {
+            if (b.blockEnd <= 0)
+                return 0;
+            const SLayout  L     = layoutOf(mon, b.n);
+            const Vector2D local = global - mon->m_position;
+            int            best  = 0;
+            double         bestD = 1e18;
+            for (int k = 0; k < b.blockEnd; ++k) {
+                const CBox     t = tileBox(L, k);
+                const Vector2D c{t.x + t.w / 2, t.y + t.h / 2};
+                const double   d = t.containsPoint(local) ? -1 : (local - c).size();
+                if (d < bestD) {
+                    bestD = d;
+                    best  = k;
+                }
+            }
+            const CBox t = tileBox(L, best);
+            return local.x < t.x + t.w / 2 ? best : best + 1;
+        }
+
+        // Can tile r.from of the move's board go in at place j of board bB? why: the refusal.
+        bool crossCheck(const SReorder& r, const SBoard& bB, int j, const char*& why) {
+            const auto merged = mergedIds();
+            why               = nullptr;
+            if (r.from < 0 || r.from >= r.blockEnd)
+                why = "guest";
+            else if (!r.refs[r.from].lock())
+                why = "placeholder"; // nothing there to move
+            else if (r.refs[r.from].lock()->getWindowCount() == 0)
+                why = "empty"; // Hyprland drops an empty workspace once it is not shown: nothing would arrive
+            else if (bB.blockEnd <= 0 || j < 0 || j > bB.blockEnd)
+                why = "no_place";
+            else if (static_cast<int>(slotOf(bB.tiles[bB.blockEnd - 1].id)) >= kSlots)
+                why = "full";
+            else if (workspaceById(bB.tiles[bB.blockEnd - 1].id + 1))
+                why = "taken";
+            else {
+                for (int k = r.from; k < r.blockEnd && !why; ++k)
+                    if (r.fixed[k])
+                        why = "merged_after";
+                for (int k = j; k < bB.blockEnd && !why; ++k)
+                    if (merged.contains(bB.tiles[k].id))
+                        why = "merged_target";
+            }
+            return !why;
+        }
+
+        bool sameCross(const SReorder& r, const SBoard& b) {
+            if (b.n != r.crossN || b.blockEnd != r.crossEnd)
+                return false;
+            for (int i = 0; i < b.n; ++i)
+                if (b.tiles[i].id != r.crossIds[i] || !(b.tiles[i].ws == r.crossRefs[i]))
+                    return false;
+            return true;
+        }
+
+        void snapshotCross(SReorder& r, const SBoard& b) {
+            r.crossN   = b.n;
+            r.crossEnd = b.blockEnd;
+            for (int i = 0; i < kMaxTiles; ++i) {
+                r.crossIds[i] = i < b.n ? b.tiles[i].id : 0;
+                if (i < b.n)
+                    r.crossRefs[i] = b.tiles[i].ws;
+                else
+                    r.crossRefs[i].reset();
+            }
+        }
+
+        // The monitor next to mon in the order of their positions (as the arrows go), or nullptr.
+        PHLMONITOR neighbourMon(const PHLMONITOR& mon, int dir) {
+            std::vector<PHLMONITOR> ms;
+            for (const auto& m : State::monitorState()->monitors())
+                if (usableMon(m))
+                    ms.push_back(m);
+            std::ranges::sort(ms, [](const PHLMONITOR& a, const PHLMONITOR& b) {
+                return a->m_position.x != b->m_position.x ? a->m_position.x < b->m_position.x : a->m_position.y < b->m_position.y;
+            });
+            for (size_t i = 0; i < ms.size(); ++i)
+                if (ms[i] == mon) {
+                    const auto k = static_cast<int64_t>(i) + dir;
+                    return k >= 0 && k < static_cast<int64_t>(ms.size()) ? ms[static_cast<size_t>(k)] : nullptr;
+                }
+            return nullptr;
+        }
+
+        // Hyprland lays a hidden workspace's windows out again only when it is shown: after a move
+        // to another monitor they keep the old monitor's coordinates, and its tile would draw them
+        // off the tile. The work area (global coordinates) and the layout, now.
+        void relayout(const PHLWORKSPACE& ws) {
+            if (!ws)
+                return;
+            if (const auto sp = ws->space()) {
+                sp->recheckWorkArea();
+                sp->recalculate();
+            }
+        }
+
+        void crossFailed(const std::string& why) {
+            auto& r = R();
+            ++r.failures;
+            r.last = "cross_fail";
+            logErr("move of a tile to another monitor not done: {}", why);
+            notifyOnce("cross-failed", std::format("a tile could not be moved to the other monitor ({}); nothing changed", why));
+            tlog("reorder", "cross mon={} from={} to_mon={} to={} result=fail why=\"{}\"", r.mon, r.from, r.crossMon, r.crossTo, why);
+            end("cross failed");
+            damageAll();
+        }
+
+        // The move across monitors (a tracked doLater, as runCommit). Every step is checked first
+        // and undone, last first, if a later one fails; the wallpapers' JSON first, as a reorder.
+        void runCross() {
+            auto&      r    = R();
+            const auto t0   = Time::steadyNow();
+            const auto monA = monitorById(r.mon), monB = monitorById(r.crossMon);
+            if (r.phase != EPhase::SETTLE || g->state != EState::OPEN || locked() || !monA || !monB || monA == monB) {
+                end("cross without a move");
+                return;
+            }
+            SBoard bA, bB;
+            buildBoard(monA, bA);
+            buildBoard(monB, bB);
+            if (!sameBoard(r, bA) || !sameCross(r, bB)) {
+                crossFailed("the board changed");
+                return;
+            }
+            const char* refusal = nullptr;
+            if (!crossCheck(r, bB, r.crossTo, refusal)) {
+                crossFailed(refusal);
+                return;
+            }
+            const int   i = r.from, eA = r.blockEnd, eB = bB.blockEnd, j = r.crossTo;
+            const WsNum X = r.ids[i], newLast = bB.tiles[eB - 1].id + 1, newX = j < eB ? bB.tiles[j].id : newLast;
+            const auto  wsX = r.refs[i].lock();
+            const int   blockA = static_cast<int>((static_cast<int64_t>(r.ids[0]) - 1) / kSlots), blockB = static_cast<int>((static_cast<int64_t>(bB.tiles[0].id) - 1) / kSlots);
+            std::vector<std::pair<WsNum, WsNum>> pairsA, pairsB, all;
+            for (int k = i + 1; k < eA; ++k)
+                pairsA.emplace_back(r.ids[k], r.ids[k - 1]);
+            for (int k = j; k < eB; ++k)
+                pairsB.emplace_back(bB.tiles[k].id, k + 1 < eB ? bB.tiles[k + 1].id : newLast);
+            all = pairsA;
+            all.insert(all.end(), pairsB.begin(), pairsB.end());
+            all.emplace_back(X, newX);
+
+            // 1. The wallpapers: X's entry goes with it, labelled with the far monitor.
+            const std::string path = backgroundsPath();
+            std::string       oldText, jsonErr;
+            bool              wrote = false;
+            if (readSmallFile(path, oldText)) {
+                // The label Background.qml writes: the monitor's model (Quickshell's screen.model).
+                const std::string                  model = monB->m_output && !monB->m_output->model.empty() ? monB->m_output->model : monB->m_name;
+                const std::map<WsNum, std::string> labels{{newX, model}};
+                if (const auto next = remapBackgroundsJson(oldText, all, jsonErr, labels)) {
+                    if (!replaceUserFile(path, *next, jsonErr)) {
+                        crossFailed("workspace-backgrounds.json: " + jsonErr);
+                        return;
+                    }
+                    wrote = true;
+                } else if (!jsonErr.empty())
+                    logOnce("reorder-json", std::format("{} is not as expected ({}); the wallpapers do not follow the move", path, jsonErr));
+            }
+
+            const auto activeABefore = activeId(monA), activeBBefore = activeId(monB);
+            const auto shownB        = monB->m_activeWorkspace;
+            std::vector<std::function<bool()>> undo;
+            size_t                             steps = 0;
+            const auto                         fail  = [&](const std::string& why) {
+                bool back = true;
+                for (size_t k = undo.size(); k-- > 0;)
+                    back = undo[k]() && back;
+                ++r.rollbacks;
+                std::string err;
+                if (wrote && !replaceUserFile(path, oldText, err))
+                    logErr("reorder: restoring {} failed: {}", path, err);
+                if (wrote)
+                    g->assets.remapWorkspaces({});
+                crossFailed(why + (back ? "" : "; the rollback failed too"));
+            };
+            const auto rename = [&](const PHLWORKSPACE& ws, WsNum from, WsNum to, const PHLMONITOR& on) -> std::string {
+                if (!ws || ws->m_monitor.get() != on.get() || ws->numberedID() != std::optional<WsNum>{from})
+                    return std::format("workspace {} is not where it was", from);
+                if (workspaceById(to))
+                    return std::format("id {} is taken", to);
+                if (const int64_t fs = g->opt.debugReorderFailStep.get(); fs > 0 && static_cast<int64_t>(steps) + 1 == fs)
+                    return std::format("debug_reorder_fail_step={}", fs);
+                if (const auto res = Config::Actions::changeWorkspaceID(ws, to); !res)
+                    return std::format("changeWorkspaceID({}, {}): {}", from, to, res.error().message);
+                ++steps;
+                undo.push_back([ws, from] { return static_cast<bool>(Config::Actions::changeWorkspaceID(ws, from)); });
+                return {};
+            };
+
+            // 2. The near monitor shows another of its own first, the one before (else after): a
+            //    workspace moved away while shown makes Hyprland create a stray one in its place.
+            if (monA->m_activeWorkspace == wsX) {
+                PHLWORKSPACE next;
+                for (int k = i - 1; k >= 0 && !next; --k)
+                    next = r.refs[k].lock();
+                for (int k = i + 1; k < eA && !next; ++k)
+                    next = r.refs[k].lock();
+                if (!next) {
+                    const WsNum nid = i > 0 ? r.ids[i - 1] : (eA > 1 ? r.ids[i + 1] : 0);
+                    if (nid && !workspaceById(nid))
+                        next = State::workspaceState()->createNumbered(Workspace::SWorkspaceNumberedID(nid), monA);
+                }
+                if (!next) {
+                    fail("nothing else to show on its monitor");
+                    return;
+                }
+                monA->changeWorkspace(next, false, true, false);
+                if (monA->m_activeWorkspace != next) {
+                    fail("its monitor could not show another workspace");
+                    return;
+                }
+                undo.push_back([monA, wsX] {
+                    monA->changeWorkspace(wsX, false, true, false);
+                    return monA->m_activeWorkspace == wsX;
+                });
+            }
+
+            // 3. Out of the way under a temporary id, onto the far monitor (hidden: its view stays).
+            WsNum temp = 0;
+            {
+                int64_t top = 0;
+                for (const auto& ref : State::workspaceState()->workspaces())
+                    if (const auto ws = ref.lock())
+                        if (const auto n = ws->numberedID())
+                            top = std::max<int64_t>(top, *n);
+                for (const auto& [a, b] : all)
+                    top = std::max<int64_t>(top, std::max<int64_t>(a, b));
+                temp = static_cast<WsNum>(top + 1);
+            }
+            if (const auto why = rename(wsX, X, temp, monA); !why.empty()) {
+                fail(why);
+                return;
+            }
+            if (const auto res = Config::Actions::moveToMonitor(wsX, monB); !res || wsX->m_monitor.get() != monB.get()) {
+                fail(std::format("moveToMonitor({}, {}){}", X, monB->m_name, res ? "" : ": " + res.error().message));
+                return;
+            }
+            relayout(wsX);
+            undo.push_back([wsX, monA] {
+                const bool ok = Config::Actions::moveToMonitor(wsX, monA) && wsX->m_monitor.get() == monA.get();
+                relayout(wsX);
+                return ok;
+            });
+            if (shownB && monB->m_activeWorkspace != shownB) {
+                monB->changeWorkspace(shownB, false, true, false);
+                if (monB->m_activeWorkspace != shownB) {
+                    fail("the far monitor's view changed");
+                    return;
+                }
+            }
+
+            // 4. The near board closes up, the far one opens a place, X takes it.
+            const auto renameAll = [&](const std::vector<std::pair<WsNum, WsNum>>& pairs, const PHLMONITOR& on, int block) -> std::string {
+                std::map<WsNum, PHLWORKSPACE> exist;
+                for (const auto& [a, b] : pairs)
+                    if (const auto ws = workspaceById(a); ws && ws->m_monitor.get() == on.get())
+                        exist[a] = ws;
+                WsNum      tmp  = 0;
+                const auto plan = planRenames(pairs, exist, block, tmp);
+                for (const auto& s : plan)
+                    if (auto why = rename(s.ws, s.from, s.to, on); !why.empty())
+                        return why;
+                return {};
+            };
+            if (auto why = renameAll(pairsA, monA, blockA); !why.empty()) {
+                fail(why);
+                return;
+            }
+            if (auto why = renameAll(pairsB, monB, blockB); !why.empty()) {
+                fail(why);
+                return;
+            }
+            if (const auto why = rename(wsX, temp, newX, monB); !why.empty()) {
+                fail(why);
+                return;
+            }
+
+            // 5. Our own id-keyed state follows.
+            g->assets.remapWorkspaces(all);
+            {
+                std::map<std::pair<MONITORID, WsNum>, SAnim> zoom;
+                const auto                                   mapIn = [](const std::vector<std::pair<WsNum, WsNum>>& pairs, WsNum id) {
+                    for (const auto& [a, b] : pairs)
+                        if (a == id)
+                            return b;
+                    return id;
+                };
+                for (auto& [key, a] : g->tileZoom) {
+                    auto k = key;
+                    if (k.first == monA->m_id && k.second == X)
+                        k = {monB->m_id, newX};
+                    else if (k.first == monA->m_id)
+                        k.second = mapIn(pairsA, k.second);
+                    else if (k.first == monB->m_id)
+                        k.second = mapIn(pairsB, k.second);
+                    zoom.insert_or_assign(k, a);
+                }
+                g->tileZoom = std::move(zoom);
+            }
+            const auto activeA = activeId(monA), activeB = activeId(monB);
+            if (activeA)
+                g->big[monA->m_id] = *activeA;
+            if (activeB)
+                g->big[monB->m_id] = *activeB;
+            int coverMs = 0;
+            for (const auto& [m, before, after] : {std::tuple{monA, activeABefore, activeA}, std::tuple{monB, activeBBefore, activeB}})
+                if (after && after != before) {
+                    // bfcavaco.background slides on the id change: the texture from now on, a close waits.
+                    g->switched.insert(m->m_id);
+                    coverMs      = actions::wsAnimMs() + kCoverExtraMs;
+                    r.coverUntil = t0 + std::chrono::milliseconds(coverMs);
+                    g->assets.wantFull(m, *after, /*now=*/false, /*hold=*/true);
+                }
+            ++r.crosses;
+            r.renames += steps;
+            r.last = std::format("cross_ok_steps={}", steps);
+            tlog("reorder", "cross mon={} from={} ws={} to_mon={} to={} new_ws={} pairs={} steps={} json={} active_a={}->{} active_b={}->{} cover_ms={} us={:.0f} result=ok", monA->m_id, i, X,
+                 monB->m_id, j, newX, all.size(), steps, wrote ? 1 : 0, activeABefore ? static_cast<int64_t>(*activeABefore) : -1, activeA ? static_cast<int64_t>(*activeA) : -1,
+                 activeBBefore ? static_cast<int64_t>(*activeBBefore) : -1, activeB ? static_cast<int64_t>(*activeB) : -1, coverMs, msBetween(t0, Time::steadyNow()) * 1000.F);
+            end("cross");
+            // The moved tile is the selection, on its new board.
+            select(SSelection{.monitor = monB->m_id, .workspace = newX, .lastIndex = j, .shown = true}, Time::steadyNow());
+            reconcileZoom(Time::steadyNow());
+            damageAll();
+        }
+
         void runCommit() {
             auto& r = R();
             r.commitLater.reset();
             if (!r.pending)
                 return;
-            r.pending      = false;
+            r.pending = false;
+            if (r.cross) {
+                runCross();
+                return;
+            }
             const auto t0  = Time::steadyNow();
             const auto mon = monitorById(r.mon);
             if (r.phase != EPhase::SETTLE || g->state != EState::OPEN || locked() || !mon) {
@@ -851,6 +1253,11 @@ OMASPACES_NS {
             r.phase   = EPhase::DRAG;
             r.press   = press.pos - residual; // drawn at its place plus pointer - press: where it is now
             r.pointer = press.pos;
+            {
+                const CBox base = tileBox(layoutOf(mon, b.n), from);
+                const Vector2D in = r.press - mon->m_position - Vector2D{base.x, base.y};
+                r.grab = base.w > 0 && base.h > 0 ? Vector2D{std::clamp(in.x / base.w, 0.0, 1.0), std::clamp(in.y / base.h, 0.0, 1.0)} : Vector2D{0.5, 0.5};
+            }
             // The lift starts at the scale the tile is drawn at now (its selection zoom).
             const auto& f = frameOf(mon);
             r.natural     = 1;
@@ -876,6 +1283,33 @@ OMASPACES_NS {
             const auto mon = monitorById(r.mon);
             if (!mon)
                 return true;
+            // Over another monitor's board: where it would go in there; its own tiles go home.
+            if (!CBox{mon->m_position, mon->m_size}.containsPoint(global)) {
+                if (const auto far = monitorAt(global); far && far != mon) {
+                    SBoard fb;
+                    buildBoard(far, fb);
+                    const int   j  = insertionIndex(far, fb, global);
+                    const char* why = nullptr;
+                    const bool  ok = crossCheck(r, fb, j, why);
+                    if (r.over != far->m_id || r.overTo != j || r.overOk != ok)
+                        tlog("reorder", "over mon={} from={} to_mon={} to={} ok={} why={}", r.mon, r.from, far->m_id, j, ok ? 1 : 0, why ? why : "-");
+                    r.over   = far->m_id;
+                    r.overTo = j;
+                    r.overOk = ok;
+                    if (r.to != r.from) {
+                        r.to = r.from;
+                        retargetGlides(r, layoutOf(mon, r.n), Time::steadyNow());
+                    }
+                }
+                damageAll();
+                return true;
+            }
+            if (r.over != MONITOR_INVALID) {
+                r.over   = MONITOR_INVALID;
+                r.overTo = -1;
+                r.overOk = false;
+                damageAll();
+            }
             // The target: the tile whose grid place is under the pointer (QML tileAt: the grid,
             // not the boxes drawn now); a gap, a refused place or another monitor keep the last.
             if (CBox{mon->m_position, mon->m_size}.containsPoint(global)) {
@@ -908,6 +1342,32 @@ OMASPACES_NS {
                 return true;
             }
             ++r.drops;
+            if (const auto far = monitorById(r.over); far && r.over != r.mon && monitorAt(global) == far) {
+                // Dropped on another monitor's board: the move across is queued (or refused: home).
+                SBoard     fb;
+                buildBoard(far, fb);
+                const int  j   = insertionIndex(far, fb, global);
+                const char* why = nullptr;
+                const bool ok  = crossCheck(r, fb, j, why);
+                r.over         = MONITOR_INVALID;
+                r.overTo       = -1;
+                r.overOk       = false;
+                r.to           = r.from;
+                settleDragged(r, layoutOf(mon, r.n), Time::steadyNow());
+                retargetGlides(r, layoutOf(mon, r.n), Time::steadyNow());
+                setCursor("grab");
+                tlog("reorder", "drop mon={} from={} to_mon={} to={} ok={} why={}", r.mon, r.from, far->m_id, j, ok ? 1 : 0, why ? why : "-");
+                if (ok) {
+                    r.cross    = true;
+                    r.crossMon = far->m_id;
+                    r.crossTo  = j;
+                    snapshotCross(r, fb);
+                    queueCommit();
+                } else
+                    ++r.refused;
+                damageAll();
+                return true;
+            }
             settleDragged(r, layoutOf(mon, r.n), Time::steadyNow());
             setCursor("grab"); // over the tile it let go of
             tlog("reorder", "drop mon={} from={} to={} commit={}", r.mon, r.from, r.to, r.to != r.from ? 1 : 0);
@@ -974,6 +1434,42 @@ OMASPACES_NS {
             g_pHyprRenderer->damageMonitor(mon);
         }
 
+        void shiftMonitor(int dir) {
+            auto& r = R();
+            if (r.phase != EPhase::IDLE || locked() || g->state != EState::OPEN)
+                return;
+            const auto sel = actions::resolve(g->sel);
+            if (!sel)
+                return;
+            const auto mon = monitorById(sel->monitor);
+            const auto far = mon ? neighbourMon(mon, dir) : nullptr;
+            if (!mon || !far)
+                return;
+            SBoard b, fb;
+            buildBoard(mon, b);
+            buildBoard(far, fb);
+            const int from = sel->lastIndex;
+            if (from < 0 || from >= b.n || b.tiles[from].id != sel->workspace)
+                return;
+            if (!begin(mon, b, from, from, true))
+                return;
+            const char* why = nullptr;
+            if (!crossCheck(r, fb, fb.blockEnd, why)) {
+                ++r.refused;
+                tlog("reorder", "refused why={} mon={} from={} to_mon={} by_key=1", why, mon->m_id, from, far->m_id);
+                end("refused");
+                return;
+            }
+            r.phase    = EPhase::SETTLE;
+            r.cross    = true;
+            r.crossMon = far->m_id;
+            r.crossTo  = fb.blockEnd;
+            snapshotCross(r, fb);
+            ++r.shifts;
+            tlog("reorder", "shift_monitor mon={} from={} ws={} to_mon={} to={}", r.mon, from, b.tiles[from].id, far->m_id, fb.blockEnd);
+            queueCommit();
+        }
+
         void abort(const char* why) {
             if (!g || g->reorder.phase == EPhase::IDLE)
                 return;
@@ -1030,6 +1526,36 @@ OMASPACES_NS {
             if (!g)
                 return;
             auto& r = R();
+            if (r.phase == EPhase::DRAG && r.over == mon->m_id && mon->m_id != r.mon && g->state == EState::OPEN) {
+                // The far monitor: a bar where the tile would go in, and the tile (its wallpaper)
+                // under the pointer, dimmed where it cannot go.
+                auto&         p = f.plan;
+                const SLayout L = p.layout;
+                const auto&   b = f.board;
+                if (r.overOk && b.blockEnd > 0 && L.tileW > 0) {
+                    const int  j = std::clamp(r.overTo, 0, b.blockEnd);
+                    const CBox t = tileBox(L, j < b.blockEnd ? j : j - 1);
+                    const double w = std::max(3.0, L.gap * 0.3);
+                    const double x = j < b.blockEnd ? t.x - L.gap / 2 : t.x + t.w + L.gap / 2;
+                    p.insertBar    = CBox{x - w / 2, t.y, w, t.h};
+                }
+                if (L.tileW > 0 && r.from >= 0 && r.from < r.n) {
+                    STilePlan gh;
+                    gh.id         = r.ids[r.from];
+                    gh.index      = -1;
+                    const float z = r.lift.value(t);
+                    const double w = L.tileW * z, h = L.tileH * z;
+                    const Vector2D local = r.pointer - mon->m_position;
+                    gh.box        = CBox{local.x - r.grab.x * w, local.y - r.grab.y * h, w, h};
+                    gh.radius     = p.R * z;
+                    gh.shadowA    = 0.45F;
+                    gh.wallA      = 0.9F;
+                    gh.grey       = r.overOk ? 0.F : 1.F;
+                    gh.z          = z;
+                    p.order.push_back(gh);
+                }
+                return;
+            }
             if (r.phase == EPhase::IDLE || mon->m_id != r.mon)
                 return;
             if (g->state != EState::OPEN && g->state != EState::CLOSING) { // reopened while it closed
@@ -1092,9 +1618,10 @@ OMASPACES_NS {
         std::string describe() {
             const auto& r = R();
             return std::format("reorder phase={} mon={} from={} to={} moving={} by_key={} pending={} committed={} drags={} drops={} cancels={} aborts={} commits={} "
-                               "failures={} rollbacks={} shifts={} refused={} renames={} cover_ms={:.0f} last={}\n",
+                               "failures={} rollbacks={} shifts={} refused={} renames={} crosses={} over={} over_to={} over_ok={} cover_ms={:.0f} last={}\n",
                                phaseName(r.phase), r.mon, r.from, r.to, r.moving, r.byKey ? 1 : 0, r.pending ? 1 : 0, r.committed ? 1 : 0, r.drags, r.drops, r.cancels,
-                               r.aborts, r.commits, r.failures, r.rollbacks, r.shifts, r.refused, r.renames,
+                               r.aborts, r.commits, r.failures, r.rollbacks, r.shifts, r.refused, r.renames, r.crosses,
+                               r.over == MONITOR_INVALID ? int64_t{-1} : static_cast<int64_t>(r.over), r.overTo, r.overOk ? 1 : 0,
                                r.coverUntil ? std::max(0.F, msBetween(Time::steadyNow(), *r.coverUntil)) : 0.F, r.last);
         }
     }

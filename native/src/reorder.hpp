@@ -17,6 +17,20 @@
 //     held Shift+arrow repeats, each repeat ignored while the previous move settles (QML shift());
 //   - a tile can be picked up while the previous move settles (QML beginDrag stops the settle):
 //     the tiles still gliding keep their glides, the previously moved tile its scale's way back.
+// Across monitors: a tile dragged off its monitor onto another one's board goes in there, before
+// the own tile under the pointer (or the nearest) when left of its centre, else after it; that
+// board draws a green bar at the place and the tile's wallpaper under the pointer (dimmed where it
+// is refused), and the tiles of its own board glide home. Shift+Alt+Left/Right sends the selected
+// tile to the end of the neighbouring monitor's own tiles. The commit (runCross, a tracked doLater):
+// the JSON first, then, each step checked and undone in reverse if a later one fails: the near
+// monitor shows another of its own workspaces if it showed this one (a workspace moved away while
+// shown makes Hyprland create a stray one in its place), the workspace goes under a temporary id
+// and onto the far monitor (hidden, so the far view stays; its windows laid out there at once),
+// the near board's later tiles close up, the far board's open a place, and it takes that id.
+// Refused: a guest, a merged id on the way, a placeholder or a workspace with no windows (Hyprland
+// drops an empty one once hidden), a far board whose last own tile is in its 10th slot or whose
+// next id is taken. A drop of a refused move glides home.
+//
 // Not movable and never targets: guests (other blocks' workspaces shown on this board) and the ids
 // Omarchy recorded as merged ($XDG_STATE_HOME/omarchy/monitors/workspaces-merged, read-only, at
 // the start of each move); a move that would shift a merged id is not a target either. A refused
@@ -82,8 +96,22 @@ OMASPACES_NS {
 
         UP<SEventLoopDoLaterLock>              commitLater, abortLater;
 
+        // Across monitors: the dragged tile over another monitor's board (DRAG), and a move to it
+        // queued by a drop or Shift+Alt+Left/Right (SETTLE, cross). The tile leaves its own board
+        // (the later ones close up) and goes in at place crossTo of the other (the later ones
+        // move up one); the boards' ids are renumbered as a reorder's are.
+        MONITORID                              over   = MONITOR_INVALID;
+        int                                    overTo = -1;
+        bool                                   overOk = false;
+        Vector2D                               grab;  // where in the tile it was picked up (0..1 of its size)
+        bool                                   cross    = false;
+        MONITORID                              crossMon = MONITOR_INVALID;
+        int                                    crossTo = -1, crossN = 0, crossEnd = 0;
+        std::array<WsNum, kMaxTiles>           crossIds{};
+        std::array<PHLWORKSPACEREF, kMaxTiles> crossRefs;
+
         // counters (dump, tests)
-        uint64_t    drags = 0, drops = 0, cancels = 0, aborts = 0, commits = 0, failures = 0, shifts = 0, refused = 0, renames = 0, rollbacks = 0;
+        uint64_t    drags = 0, drops = 0, cancels = 0, aborts = 0, commits = 0, failures = 0, shifts = 0, refused = 0, renames = 0, rollbacks = 0, crosses = 0;
         std::string last = "-"; // the last commit's result
     };
 
@@ -112,6 +140,10 @@ OMASPACES_NS {
 
         // Shift+arrows: move the selected tile one place (dx) or one row (dy).
         void shift(int dx, int dy);
+
+        // Shift+Alt+Left/Right: move the selected tile to the end of the neighbouring monitor's
+        // own tiles (dir -1 left, 1 right, by the monitors' positions).
+        void shiftMonitor(int dir);
 
         // Ends any move at once, without a commit (a queued one is dropped). Safe in any context:
         // it only changes our state.

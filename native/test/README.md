@@ -15,6 +15,7 @@ screenshots go to `~/.cache/`, never into the repository.
 | `t11_reorder.sh PLUGIN.so [--quick\|--full]` | T11: reorder (M3a, design §9.6): drag and Shift+arrows, the renumbering, its aborts, the zoom across a renumber, the renumbered active's full-size wallpaper at the close |
 | `t12_quality.sh PLUGIN.so [--quick\|--full]` | T12: tile pictures (M2, design §7.8): quality against the ideal downscale, freshness (also after animations), frost (also in the zooming big tile), zoom, no_screen_share (windows, layers, the zoom), memory |
 | `t15_remove.sh PLUGIN.so` | T15: Delete (M3b): the selected workspace's removal through the configuration's `omaspaces_remove`; `T15_LUA=file` tests a person's own |
+| `t17_cross.sh PLUGIN.so` | T17: a tile moved to another monitor (Shift+Alt+Left/Right, a drag onto the other board): ids, views, the JSON, the windows' layout, refusals, the rollback |
 | `t16_follow.sh PLUGIN.so` | T16: a workspace bind's `hl.plugin.omaspaces.follow()` moves the selection to the shown tile, also when the switch is to the workspace already shown (no Hyprland event) |
 | `review_regress.sh PLUGIN.so` | the hardening review's findings that the harness can show (LT-01, LT-03, RR-01, RR-02, RR-03, RR-04, IN-01, IN-02, IN-06) and gap c of M1; one live-light instance, about 40 s |
 | `lib/acc.sh` | the code T1 ... T8 share (instance, scene, load, checks, report) |
