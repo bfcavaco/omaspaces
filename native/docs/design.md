@@ -700,7 +700,7 @@ Keys are taken with a handler on `g_pSeatManager->m_keyboardEventHandlers` (`Sea
 | key (keysym) | action |
 |---|---|
 | Escape | Close without switching (the user's non-consuming Superwhisper bind on Escape still runs first) |
-| Left, Right | Previous or next tile, continuing into the neighbouring monitor at the row edge |
+| Left, Right | Previous or next tile in the monitor's order, across its rows; past its first or last tile, the neighbouring monitor's last or first (T18) |
 | Up, Down | The row above or below |
 | Alt+Left, Alt+Right | The monitor beside, on its active workspace |
 | Tab, ISO_Left_Tab | Next, previous |

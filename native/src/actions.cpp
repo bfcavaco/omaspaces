@@ -155,24 +155,17 @@ OMASPACES_NS {
                 }
                 case EMove::LEFT:
                 case EMove::RIGHT: {
-                    const int dx  = m == EMove::RIGHT ? 1 : -1;
-                    const int col = i % cols, row = i / cols;
-                    if (dx > 0 && col < cols - 1 && i + 1 < n) {
-                        select(tile(nm, i + 1), t);
+                    // The monitor's tiles in order, across its rows; past its first or last tile, the
+                    // neighbouring monitor's last or first.
+                    const int dx = m == EMove::RIGHT ? 1 : -1;
+                    if (i + dx >= 0 && i + dx < n) {
+                        select(tile(nm, i + dx), t);
                         return;
                     }
-                    if (dx < 0 && col > 0) {
-                        select(tile(nm, i - 1), t);
-                        return;
-                    }
-                    // Off the row's edge: the neighbouring monitor, on the same row where it has one.
                     const SNavMon* o = neighbour(dx);
                     if (!o)
                         return;
-                    const int on = o->board.n, oc = std::max(1, o->cols);
-                    const int orow   = std::min(row, (on - 1) / oc);
-                    const int target = dx > 0 ? orow * oc : std::min(on - 1, orow * oc + oc - 1);
-                    select(tile(*o, target), t);
+                    select(tile(*o, dx > 0 ? 0 : o->board.n - 1), t);
                     return;
                 }
                 case EMove::HOME:
